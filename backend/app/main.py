@@ -36,7 +36,8 @@ from .registry import middleware as mw_registry  # noqa: E402
 from .registry import models as model_registry  # noqa: E402
 from .registry import python_tools  # noqa: E402
 from .registry import tools as tool_registry  # noqa: E402
-from .spec import AgentSpec  # noqa: E402
+from .secrets_store import SECRET_PREFIX, SecretInput, SecretStore  # noqa: E402
+from .spec import AgentSpec, HttpTool, HttpToolSpec, McpServer  # noqa: E402
 from .store import SpecStore  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
@@ -86,6 +87,7 @@ async def no_access(_request: Request, _error: NoAccess) -> JSONResponse:
 
 store = SpecStore()
 connections = ConnectionStore()
+secrets = SecretStore()
 
 # checkpointer เป็น Tier B: ระบบเลือกให้ ไม่ใช่ user
 try:
@@ -115,7 +117,9 @@ def get_registry() -> dict[str, Any]:
     """ฟอร์มฝั่ง UI generate ตัวเองจากอันนี้ — เพิ่ม tool ในโค้ดแล้ว UI มีตัวเลือกใหม่เอง"""
     return {
         "connections": [c.public() for c in connections.list()],
-        "connection_kinds": [{"ref": k, "label": v} for k, v in KIND_LABELS.items()],
+        # "env" อ่าน key จาก server ซึ่ง user ตั้งเองไม่ได้ จึงไม่เสนอในหน้าเว็บ
+        "connection_kinds": [{"ref": k, "label": v} for k, v in KIND_LABELS.items() if k != "env"],
+        "http_tools": {"allowed_hosts": sorted(tool_registry.allowed_hosts())},
         "models": model_registry.describe(),
         "tools": tool_registry.describe(),
         "python_tools": python_tools.describe(),
@@ -143,7 +147,7 @@ def validate_spec(body: dict[str, Any]) -> ValidateResult:
         spec = AgentSpec.model_validate(body)
     except Exception as exc:  # noqa: BLE001
         return ValidateResult(ok=False, problems=[str(exc)])
-    problems = spec.validate_refs() + _connection_problems(spec)
+    problems = spec.validate_refs() + _environment_problems(spec)
     return ValidateResult(ok=not problems, problems=problems, fingerprint=spec.fingerprint())
 
 
@@ -257,22 +261,45 @@ def _parse(body: dict[str, Any]) -> AgentSpec:
         spec = AgentSpec.model_validate(body)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(422, f"spec ไม่ถูกต้อง: {exc}") from exc
-    problems = spec.validate_refs() + _connection_problems(spec)
+    problems = spec.validate_refs() + _environment_problems(spec)
     if problems:
         raise HTTPException(422, {"problems": problems})
     return spec
 
 
-def _connection_problems(spec: AgentSpec) -> list[str]:
-    """เช็คว่า connection ที่ spec อ้างมีอยู่จริง — ต้องทำที่นี่ เพราะ spec.py
+def _secret_refs(spec: AgentSpec) -> set[str]:
+    """ชื่อ secret ทั้งหมดที่ spec อ้าง — จาก HTTP tool และ header ของ MCP server"""
+    names = {t.spec.auth.secret_ref for t in spec.tools
+             if isinstance(t, HttpTool) and t.spec.auth.type != "none" and t.spec.auth.secret_ref}
+    for server in spec.mcp_servers.values():
+        names |= {v[len(SECRET_PREFIX):] for v in server.headers.values() if v.startswith(SECRET_PREFIX)}
+    return names
+
+
+def _environment_problems(spec: AgentSpec) -> list[str]:
+    """สิ่งที่ spec อ้างแต่ยังไม่มีในระบบนี้ — ต้องทำที่นี่ เพราะ spec.py
     ไม่ควรรู้จัก store (จะได้ export/import spec ข้ามเครื่องได้)"""
     out: list[str] = []
+    if not spec.model.connection:
+        out.append("ยังไม่ได้เลือก connection ของ model — เลือกในการ์ด Model")
     refs = {spec.model.connection} | {sa.connection for sa in spec.subagents}
     for ref in {r for r in refs if r}:
         try:
             connections.get(ref)  # type: ignore[arg-type]
         except FileNotFoundError:
             out.append(f"อ้าง connection '{ref}' ที่ยังไม่ได้สร้าง")
+    for t in spec.tools:
+        if isinstance(t, HttpTool):
+            if problem := tool_registry.host_problem(t.spec.url_template):
+                out.append(f"HTTP tool '{t.ref}': {problem}")
+            if t.spec.auth.type != "none" and not t.spec.auth.secret_ref:
+                out.append(f"HTTP tool '{t.ref}': ต้องเลือก secret สำหรับ login")
+    for name, server in spec.mcp_servers.items():
+        if problem := tool_registry.host_problem(server.url):
+            out.append(f"MCP server '{name}': {problem}")
+    for name in sorted(_secret_refs(spec)):
+        if not secrets.exists(name) and not os.getenv(name):
+            out.append(f"อ้าง secret '{name}' ที่ยังไม่ได้สร้างในหน้า Secrets")
     return out
 
 
@@ -396,6 +423,109 @@ async def run_python_tool(body: PythonToolDraft) -> dict[str, Any]:
     return await asyncio.to_thread(
         python_tools.run_code, body.code, body.kwargs, timeout_s=body.timeout_s
     )
+
+
+# --------------------------------------------------------------------------- secrets
+def _secret_usage() -> dict[str, list[str]]:
+    """secret แต่ละชื่อถูก agent ตัวไหนใช้อยู่ (ดูเวอร์ชันที่ใช้งานอยู่ของแต่ละตัว)"""
+    usage: dict[str, list[str]] = {}
+    for row in store.list_agents():
+        try:
+            spec = store.get(row["id"])
+        except Exception:  # noqa: BLE001
+            continue
+        for name in _secret_refs(spec):
+            usage.setdefault(name, []).append(spec.name)
+    return usage
+
+
+def _audit_secret(request: Request, action: str, name: str) -> None:
+    """บันทึกว่าใครทำอะไรกับ secret ตัวไหน — ไม่เคยบันทึกค่า"""
+    AUDIT.write({
+        "resource_type": "secret", "resource_id": name, "action": action, "status": "success",
+        **{k: v for k, v in _actor(request).items() if k != "request_url"},
+        "request": f"{action} secret {name}",
+        "optional_info": {"event": "secret.change"},
+    })
+
+
+@api.get("/secrets")
+def list_secrets() -> list[dict[str, Any]]:
+    """ไม่มีค่าจริงในผลลัพธ์ มีแค่ค่าที่ mask แล้ว และ agent ที่ใช้อยู่"""
+    usage = _secret_usage()
+    return [{**s.public(), "used_by": usage.get(s.name, [])} for s in secrets.list()]
+
+
+@api.post("/secrets")
+def create_secret(body: SecretInput, request: Request) -> dict[str, Any]:
+    try:
+        saved = secrets.create(body)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    _audit_secret(request, "create", saved.name)
+    factory.invalidate()  # agent ที่สร้างไม่ผ่านเพราะยังไม่มี secret นี้ จะได้สร้างใหม่
+    return saved.public()
+
+
+@api.put("/secrets/{name}")
+def update_secret(name: str, body: SecretInput, request: Request) -> dict[str, Any]:
+    """value เว้นว่าง = คงค่าเดิม แก้ได้แค่คำอธิบาย"""
+    try:
+        saved = secrets.update(name, body)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    _audit_secret(request, "update", saved.name)
+    factory.invalidate()  # agent ที่ cache ไว้ถือค่าเก่าอยู่
+    return saved.public()
+
+
+@api.delete("/secrets/{name}")
+def delete_secret(name: str, request: Request) -> dict[str, str]:
+    try:
+        secrets.delete(name)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    _audit_secret(request, "delete", name)
+    factory.invalidate()
+    return {"status": "deleted"}
+
+
+# --------------------------------------------------------------------------- http + mcp tools
+class HttpToolDraft(BaseModel):
+    ref: str = "draft"
+    description: str = "draft"
+    spec: HttpToolSpec
+    args: dict[str, Any] = Field(default_factory=dict)
+
+
+@api.post("/tools/http/test")
+async def test_http_tool(body: HttpToolDraft) -> dict[str, Any]:
+    """ยิงจริงหนึ่งครั้งด้วย argument ที่ใส่มา ให้ user เห็นผลก่อนเพิ่มเข้า agent"""
+    def call() -> dict[str, Any]:
+        try:
+            built = tool_registry.build_http_tool(body.ref, body.description, body.spec)
+            return {"ok": True, "result": built.invoke(body.args)}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)[:1000]}
+
+    return await asyncio.to_thread(call)
+
+
+class McpServerDraft(BaseModel):
+    server: McpServer
+
+
+@api.post("/tools/mcp/list")
+async def list_mcp_tools(body: McpServerDraft) -> dict[str, Any]:
+    """ต่อ MCP server แล้วคืนรายการ tool ให้ user เลือกว่าจะใช้ตัวไหน"""
+    def call() -> dict[str, Any]:
+        try:
+            tools = tool_registry.list_mcp_tools(body.server)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)[:1000]}
+        return {"ok": True, "tools": [{"name": t.name, "description": t.description or ""} for t in tools]}
+
+    return await asyncio.to_thread(call)
 
 
 # --------------------------------------------------------------------------- run
@@ -539,6 +669,8 @@ def _jsonable(value: Any) -> Any:
 @api.post("/runs/stream")
 async def run_stream(req: RunRequest, request: Request) -> StreamingResponse:
     spec = _resolve_spec(req.agent_id, req.version, req.spec)
+    if not spec.model.connection:
+        raise HTTPException(400, "agent นี้ยังไม่ได้เลือก connection ของ model — เลือกในการ์ด Model ก่อน")
     try:
         built = factory.get_agent(spec, checkpointer=CHECKPOINTER)
     except Exception as exc:  # noqa: BLE001

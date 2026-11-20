@@ -1,6 +1,6 @@
-import { useState, type FormEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { api, messageOf } from '../api';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { api, messageOf, type Connection } from '../api';
 import { useAgents } from '../agents';
 import { Modal } from './Modal';
 import { Problems } from './Problems';
@@ -11,19 +11,34 @@ export function CreateAgent({ onClose }: { onClose: () => void }) {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [problems, setProblems] = useState<string[]>([]);
+  const [connections, setConnections] = useState<Connection[] | null>(null);
+  const [connection, setConnection] = useState('');
+
+  useEffect(() => {
+    api
+      .connections()
+      .then((list) => {
+        setConnections(list);
+        setConnection(list[0]?.name ?? '');
+      })
+      .catch((error) => setProblems([messageOf(error)]));
+  }, []);
 
   async function create(event: FormEvent) {
     event.preventDefault();
+    const chosen = connections?.find((c) => c.name === connection);
+    if (!chosen) {
+      setProblems(['เลือก connection ของ model']);
+      return;
+    }
     try {
-      // A new agent starts on the first connection, so it can answer straight away.
-      const connection = (await api.connections())[0];
       const spec = await api.createAgent({
         name,
         description,
         instructions: 'คุณคือผู้ช่วยที่ตอบสั้น กระชับ และตรงคำถาม',
         model: {
-          connection: connection?.name ?? null,
-          ref: connection?.default_model || 'anthropic:claude-sonnet-4-6',
+          connection: chosen.name,
+          ref: chosen.default_model || 'gpt-4o',
           temperature: null,
           max_tokens: null,
         },
@@ -47,6 +62,22 @@ export function CreateAgent({ onClose }: { onClose: () => void }) {
           คำอธิบาย
           <input value={description} onChange={(e) => setDescription(e.target.value)} />
         </label>
+        <label className="field">
+          LLM connection
+          <select value={connection} onChange={(e) => setConnection(e.target.value)}>
+            {connections?.length === 0 && <option value="">ยังไม่มี connection</option>}
+            {connections?.map((c) => (
+              <option key={c.id} value={c.name}>
+                {c.name} · {c.default_model || 'ยังไม่ระบุ model'}
+              </option>
+            ))}
+          </select>
+        </label>
+        {connections?.length === 0 && (
+          <p className="notice" style={{ marginBottom: 12 }}>
+            ต้องมี connection ก่อนสร้าง agent <Link to="/connections" onClick={onClose}>ไปหน้า Connections</Link>
+          </p>
+        )}
         <Problems items={problems} />
         <div className="row end">
           <button type="button" onClick={onClose}>

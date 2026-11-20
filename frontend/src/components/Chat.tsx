@@ -237,7 +237,8 @@ export function Chat({
       <div className="chat-log" aria-live="polite">
         {needsConnection && (
           <p className="notice">
-            ยังไม่มี LLM connection agent จะตอบไม่ได้จนกว่าจะ <Link to="/connections">เพิ่ม connection</Link>
+            agent นี้ยังไม่ได้เลือก LLM connection เลือกในการ์ด Model ทางขวา หรือ{' '}
+            <Link to="/connections">เพิ่ม connection</Link> ถ้ายังไม่มี
           </p>
         )}
         {items.length === 0 && (

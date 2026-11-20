@@ -147,9 +147,21 @@ def _current_time():
 
 # --------------------------------------------------------------------------- http
 
-def _allowed_hosts() -> set[str]:
+def allowed_hosts() -> set[str]:
+    """ปลายทางที่ HTTP tool และ MCP server เรียกได้ — นโยบายของ deployment ว่าง = บล็อกหมด"""
     raw = os.getenv("HTTP_TOOL_ALLOWED_HOSTS", "").strip()
     return {h.strip().lower() for h in raw.split(",") if h.strip()}
+
+
+def host_problem(url: str) -> str | None:
+    """เหตุผลที่เรียก url นี้ไม่ได้ เป็นคำสำหรับ user · None = เรียกได้ (กัน SSRF)"""
+    parts = urlparse(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return f"'{url}' ต้องเป็นที่อยู่แบบ http:// หรือ https://"
+    host = parts.hostname.lower()
+    if host not in allowed_hosts():
+        return f"ปลายทาง '{host}' ยังไม่อยู่ในรายการที่ผู้ดูแลระบบอนุญาต"
+    return None
 
 
 def build_http_tool(ref: str, description: str, spec: Any) -> Any:
@@ -159,22 +171,20 @@ def build_http_tool(ref: str, description: str, spec: Any) -> Any:
     """
     import httpx
 
-    host = (urlparse(spec.url_template).hostname or "").lower()
-    allowed = _allowed_hosts()
-    if not allowed or host not in allowed:
-        raise RuntimeError(
-            f"host '{host}' ไม่อยู่ใน HTTP_TOOL_ALLOWED_HOSTS — เพิ่มใน .env ก่อน (กัน SSRF)"
-        )
+    from .. import secrets_store
+
+    if problem := host_problem(spec.url_template):
+        raise RuntimeError(f"tool '{ref}': {problem}")
 
     def _headers() -> dict[str, str]:
         h: dict[str, str] = {}
         auth = spec.auth
         if auth.type != "none":
             if not auth.secret_ref:
-                raise RuntimeError(f"tool '{ref}': auth.type={auth.type} แต่ไม่ได้ระบุ secret_ref")
-            value = os.getenv(auth.secret_ref)
+                raise RuntimeError(f"tool '{ref}': ต้องเลือก secret สำหรับ login")
+            value = secrets_store.resolve(auth.secret_ref)
             if not value:
-                raise RuntimeError(f"tool '{ref}': ยังไม่ได้ตั้ง env '{auth.secret_ref}'")
+                raise RuntimeError(f"tool '{ref}': ยังไม่มี secret ชื่อ '{auth.secret_ref}' ในหน้า Secrets")
             if auth.type == "bearer":
                 h["Authorization"] = f"Bearer {value}"
             else:
@@ -209,31 +219,61 @@ def build_http_tool(ref: str, description: str, spec: Any) -> Any:
 
 # --------------------------------------------------------------------------- mcp
 
+# spec ใช้ชื่อสั้น "http" ส่วน adapter เรียกว่า streamable_http
+_MCP_TRANSPORTS = {"http": "streamable_http", "sse": "sse"}
+
+
+def mcp_connection(server: Any) -> dict[str, Any]:
+    """McpServer ใน spec -> config ของ adapter · header ค่า "secret:NAME" ถูกแทนด้วยค่าจริง"""
+    from .. import secrets_store
+
+    if problem := host_problem(server.url):
+        raise RuntimeError(problem)
+    headers: dict[str, str] = {}
+    for key, value in server.headers.items():
+        if value.startswith(secrets_store.SECRET_PREFIX):
+            name = value[len(secrets_store.SECRET_PREFIX):]
+            real = secrets_store.resolve(name)
+            if not real:
+                raise RuntimeError(f"ยังไม่มี secret ชื่อ '{name}' ในหน้า Secrets")
+            headers[key] = real
+        else:
+            headers[key] = value
+    conf: dict[str, Any] = {"transport": _MCP_TRANSPORTS[server.transport], "url": server.url}
+    if headers:
+        conf["headers"] = headers
+    return conf
+
+
+def _run_async(coro: Any) -> Any:
+    """factory เป็น sync แต่ถูกเรียกจาก endpoint ที่มี event loop อยู่แล้ว จึงรันใน thread แยก"""
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result(timeout=60)
+
+
+def list_mcp_tools(server: Any) -> list[Any]:
+    """tool ทั้งหมดที่ server นี้มี — ใช้ทั้งตอนสร้าง agent และตอนให้ user เลือกในฟอร์ม"""
+    from langchain_mcp_adapters.client import MultiServerMCPClient
+
+    client = MultiServerMCPClient({"server": mcp_connection(server)})
+    return _run_async(client.get_tools())
+
+
 def build_mcp_tools(servers: dict[str, Any], entries: list[Any]) -> list[Any]:
-    """เชื่อม remote MCP server. ค่า header ที่ขึ้นต้น 'secret:' -> อ่านจาก env."""
-    try:
-        from langchain_mcp_adapters.client import MultiServerMCPClient  # type: ignore
-    except ImportError as exc:  # pragma: no cover
-        raise RuntimeError(
-            "ต้องติดตั้ง langchain-mcp-adapters ก่อนถึงจะใช้ tool ชนิด mcp ได้"
-        ) from exc
-
-    wanted = {e.server for e in entries}
-    conf: dict[str, Any] = {}
-    for name, srv in servers.items():
-        if name not in wanted:
-            continue
-        headers = {}
-        for k, v in srv.headers.items():
-            headers[k] = os.getenv(v[7:], "") if v.startswith("secret:") else v
-        conf[name] = {"transport": srv.transport, "url": srv.url, "headers": headers}
-
-    client = MultiServerMCPClient(conf)
-    all_tools = client.get_tools()  # sync facade; ถ้า API เป็น async ให้ย้ายไป factory async
-
+    """tool จาก remote MCP server ตามที่ spec เลือกไว้ (include / exclude)."""
     keep: list[Any] = []
     for e in entries:
-        for t in all_tools:
+        server = servers.get(e.server)
+        if server is None:
+            raise RuntimeError(f"ไม่พบ MCP server '{e.server}'")
+        try:
+            tools = list_mcp_tools(server)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"ต่อ MCP server '{e.server}' ไม่ได้: {exc}") from exc
+        for t in tools:
             name = getattr(t, "name", "")
             if e.include_tools and name not in e.include_tools:
                 continue

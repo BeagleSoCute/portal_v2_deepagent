@@ -2,15 +2,20 @@ import { useState, type ReactNode } from 'react';
 import {
   api,
   type Connection,
-  type JsonSchema,
+  type HttpTool,
+  type McpTool,
   type PythonTool,
   type Registry,
+  type Secret,
   type Skill,
   type Spec,
   type SubAgent,
   type Tool,
 } from '../api';
+import { HttpToolDialog } from './HttpToolDialog';
+import { McpServerDialog, type McpChoice } from './McpServerDialog';
 import { Modal } from './Modal';
+import { ParamField } from './ParamField';
 import { Problems } from './Problems';
 import { PythonToolDialog } from './PythonToolDialog';
 
@@ -18,10 +23,46 @@ type Props = {
   draft: Spec;
   registry: Registry;
   connections: Connection[];
+  secrets: Secret[];
   onChange: (next: Spec) => void;
 };
 
 const toolName = (tool: Tool) => (tool.kind === 'mcp' ? tool.server : tool.ref);
+
+/** Names the agent can call: one per tool, or each picked tool of an MCP server. */
+const callableNames = (draft: Spec) =>
+  draft.tools.flatMap((tool) => (tool.kind === 'mcp' ? tool.include_tools : [tool.ref]));
+
+const KIND_LABEL: Record<Tool['kind'], string> = { builtin: 'builtin', python: 'python', http: 'HTTP', mcp: 'MCP' };
+
+function ConnectionSelect({
+  connections,
+  value,
+  onChange,
+  emptyLabel,
+}: {
+  connections: Connection[];
+  value: string | null;
+  onChange: (connection: Connection | null) => void;
+  emptyLabel: string;
+}) {
+  const chosen = connections.find((c) => c.name === value || c.id === value);
+  return (
+    <select
+      value={chosen?.name ?? ''}
+      onChange={(e) => onChange(connections.find((c) => c.name === e.target.value) ?? null)}
+    >
+      <option value="">{emptyLabel}</option>
+      {connections.map((c) => (
+        <option key={c.id} value={c.name}>
+          {c.name}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+const optionalNumber = (raw: string) => (raw === '' ? null : Number(raw));
 
 function ModelSection({ draft, connections, onChange }: Props) {
   const model = draft.model;
@@ -31,35 +72,62 @@ function ModelSection({ draft, connections, onChange }: Props) {
     <>
       <label className="field">
         Connection
-        <select
-          value={chosen?.name ?? ''}
-          onChange={(e) => {
-            const next = connections.find((c) => c.name === e.target.value);
+        <ConnectionSelect
+          connections={connections}
+          value={model.connection}
+          emptyLabel="เลือก connection"
+          onChange={(next) =>
             onChange({
               ...draft,
               model: { ...model, connection: next?.name ?? null, ref: next?.default_model || model.ref },
-            });
-          }}
-        >
-          <option value="">อ่านจาก environment</option>
-          {connections.map((c) => (
-            <option key={c.id} value={c.name}>
-              {c.name}
-            </option>
-          ))}
-        </select>
+            })
+          }
+        />
       </label>
+      {!model.connection && (
+        <p className="field-error">
+          {connections.length === 0
+            ? 'ยังไม่มี connection ให้เพิ่มในหน้า Connections ก่อน'
+            : 'เลือก connection ก่อน agent จะตอบได้'}
+        </p>
+      )}
+      {model.connection && !chosen && (
+        <p className="field-error">ไม่พบ connection ชื่อ {model.connection} ให้สร้างในหน้า Connections ก่อน</p>
+      )}
       <label className="field">
         Model
         <input
           value={model.ref}
-          placeholder={chosen ? 'gpt-4o' : 'anthropic:claude-sonnet-4-6'}
+          placeholder={chosen?.default_model || 'gpt-4o'}
           onChange={(e) => onChange({ ...draft, model: { ...model, ref: e.target.value } })}
         />
       </label>
-      {model.connection && !chosen && (
-        <p className="field-error">ไม่พบ connection ชื่อ {model.connection} ให้สร้างในหน้า Connections ก่อน</p>
-      )}
+      <div className="grid-2">
+        <label className="field">
+          Temperature (0–2)
+          <input
+            type="number"
+            min={0}
+            max={2}
+            step={0.1}
+            value={model.temperature ?? ''}
+            placeholder="ค่าเริ่มต้นของ model"
+            onChange={(e) => onChange({ ...draft, model: { ...model, temperature: optionalNumber(e.target.value) } })}
+          />
+          <span className="hint">ต่ำ = ตอบคงที่ สูง = หลากหลาย</span>
+        </label>
+        <label className="field">
+          ความยาวคำตอบสูงสุด (token)
+          <input
+            type="number"
+            min={1}
+            max={200000}
+            value={model.max_tokens ?? ''}
+            placeholder="ค่าเริ่มต้นของ model"
+            onChange={(e) => onChange({ ...draft, model: { ...model, max_tokens: optionalNumber(e.target.value) } })}
+          />
+        </label>
+      </div>
     </>
   );
 }
@@ -114,19 +182,35 @@ function LimitsSection({ draft, onChange }: Props) {
   );
 }
 
-function Tools({ draft, registry, onChange }: Props) {
-  const [dialog, setDialog] = useState<{ tool?: PythonTool } | null>(null);
+type ToolDialog =
+  | { kind: 'python'; tool?: PythonTool }
+  | { kind: 'http'; tool?: HttpTool }
+  | { kind: 'mcp'; choice?: McpChoice };
+
+function Tools({ draft, registry, secrets, onChange }: Props) {
+  const [dialog, setDialog] = useState<ToolDialog | null>(null);
   const names = draft.tools.map(toolName);
   const available = registry.tools.filter((t) => !names.includes(t.ref));
+  const allowedHosts = registry.http_tools.allowed_hosts;
 
-  function remove(name: string) {
-    const { [name]: _dropped, ...interruptOn } = draft.hitl.interrupt_on;
-    onChange({
-      ...draft,
-      tools: draft.tools.filter((t) => toolName(t) !== name),
+  // A tool's callable names leave everything that refers to them: approvals and subagents.
+  function without(spec: Spec, gone: string[]): Spec {
+    const interruptOn = Object.fromEntries(Object.entries(spec.hitl.interrupt_on).filter(([k]) => !gone.includes(k)));
+    return {
+      ...spec,
       hitl: { interrupt_on: interruptOn },
-      subagents: draft.subagents.map((s) => ({ ...s, tools: s.tools.filter((t) => t !== name) })),
-    });
+      subagents: spec.subagents.map((s) => ({ ...s, tools: s.tools.filter((t) => !gone.includes(t)) })),
+    };
+  }
+
+  function remove(tool: Tool) {
+    const name = toolName(tool);
+    const next = { ...draft, tools: draft.tools.filter((t) => toolName(t) !== name) };
+    if (tool.kind === 'mcp') {
+      const { [tool.server]: _dropped, ...servers } = draft.mcp_servers;
+      next.mcp_servers = servers;
+    }
+    onChange(without(next, tool.kind === 'mcp' ? tool.include_tools : [name]));
   }
 
   function setApproval(name: string, on: boolean) {
@@ -134,14 +218,50 @@ function Tools({ draft, registry, onChange }: Props) {
     onChange({ ...draft, hitl: { interrupt_on: on ? { ...rest, [name]: true } : rest } });
   }
 
-  function savePython(tool: PythonTool) {
-    const editing = dialog?.tool;
-    const tools = editing
-      ? draft.tools.map((t) => (toolName(t) === editing.ref ? tool : t))
-      : [...draft.tools, tool];
-    onChange({ ...draft, tools });
+  function setParams(ref: string, params: Record<string, unknown>) {
+    onChange({
+      ...draft,
+      tools: draft.tools.map((t) => (t.kind === 'builtin' && t.ref === ref ? { ...t, params } : t)),
+    });
+  }
+
+  function replaceOrAdd(previous: string | undefined, tool: Tool) {
+    const tools = previous ? draft.tools.map((t) => (toolName(t) === previous ? tool : t)) : [...draft.tools, tool];
+    return { ...draft, tools };
+  }
+
+  // Save from a dialog. A renamed tool keeps its approval setting under the new name.
+  function saveTool(previous: string | undefined, tool: PythonTool | HttpTool) {
+    let next = replaceOrAdd(previous, tool);
+    if (previous && previous !== tool.ref) {
+      const approved = draft.hitl.interrupt_on[previous] === true;
+      next = without(next, [previous]);
+      if (approved) next.hitl = { interrupt_on: { ...next.hitl.interrupt_on, [tool.ref]: true } };
+    }
+    onChange(next);
     setDialog(null);
   }
+
+  function saveMcp(choice: McpChoice) {
+    const old = draft.tools.find((t): t is McpTool => t.kind === 'mcp' && t.server === choice.name);
+    const entry: McpTool = { kind: 'mcp', server: choice.name, include_tools: choice.tools, exclude_tools: [] };
+    const next = replaceOrAdd(old ? choice.name : undefined, entry);
+    next.mcp_servers = { ...draft.mcp_servers, [choice.name]: choice.server };
+    const dropped = (old?.include_tools ?? []).filter((t) => !choice.tools.includes(t));
+    onChange(without(next, dropped));
+    setDialog(null);
+  }
+
+  const approval = (name: string) => (
+    <label className="check">
+      <input
+        type="checkbox"
+        checked={draft.hitl.interrupt_on[name] === true}
+        onChange={(e) => setApproval(name, e.target.checked)}
+      />
+      ต้องอนุมัติ
+    </label>
+  );
 
   return (
     <>
@@ -149,40 +269,75 @@ function Tools({ draft, registry, onChange }: Props) {
       <ul className="rows">
         {draft.tools.map((tool) => {
           const name = toolName(tool);
+          const builtin = tool.kind === 'builtin' ? registry.tools.find((t) => t.ref === tool.ref) : undefined;
+          const params = Object.entries(builtin?.params_schema?.properties ?? {});
           return (
             <li key={name}>
               <div className="row-main">
-                <strong>{name}</strong> <span className="badge">{tool.kind}</span>
-                {tool.kind === 'builtin' && (
-                  <p className="muted">{registry.tools.find((t) => t.ref === tool.ref)?.doc}</p>
+                <strong>{name}</strong> <span className="badge">{KIND_LABEL[tool.kind]}</span>
+                {tool.kind === 'builtin' && <p className="muted">{builtin?.doc}</p>}
+                {tool.kind === 'http' && (
+                  <p className="muted">
+                    {tool.spec.method} {tool.spec.url_template}
+                  </p>
                 )}
-                {(tool.kind === 'http' || tool.kind === 'mcp') && (
-                  <p className="muted">แก้รายละเอียดได้ใน JSON</p>
-                )}
+                {tool.kind === 'mcp' && <p className="muted">{draft.mcp_servers[tool.server]?.url}</p>}
               </div>
-              {tool.kind !== 'mcp' && (
-                <label className="check">
-                  <input
-                    type="checkbox"
-                    checked={draft.hitl.interrupt_on[name] === true}
-                    onChange={(e) => setApproval(name, e.target.checked)}
-                  />
-                  ต้องอนุมัติ
-                </label>
-              )}
+              {tool.kind !== 'mcp' && approval(name)}
               {tool.kind === 'python' && (
-                <button type="button" onClick={() => setDialog({ tool })}>
+                <button type="button" onClick={() => setDialog({ kind: 'python', tool })}>
                   แก้โค้ด
                 </button>
               )}
-              <button type="button" className="ghost" aria-label={`ลบ ${name}`} onClick={() => remove(name)}>
+              {tool.kind === 'http' && (
+                <button type="button" onClick={() => setDialog({ kind: 'http', tool })}>
+                  แก้
+                </button>
+              )}
+              {tool.kind === 'mcp' && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDialog({
+                      kind: 'mcp',
+                      choice: { name: tool.server, server: draft.mcp_servers[tool.server], tools: tool.include_tools },
+                    })
+                  }
+                >
+                  แก้
+                </button>
+              )}
+              <button type="button" className="ghost" aria-label={`ลบ ${name}`} onClick={() => remove(tool)}>
                 ลบ
               </button>
+              {tool.kind === 'builtin' && params.length > 0 && (
+                <div className="tool-extra">
+                  {params.map(([key, schema]) => (
+                    <ParamField
+                      key={key}
+                      name={key}
+                      schema={schema}
+                      value={tool.params[key]}
+                      onChange={(value) => setParams(tool.ref, { ...tool.params, [key]: value })}
+                    />
+                  ))}
+                </div>
+              )}
+              {tool.kind === 'mcp' && (
+                <div className="tool-extra">
+                  {tool.include_tools.map((inner) => (
+                    <div key={inner} className="summary-line">
+                      <code>{inner}</code>
+                      {approval(inner)}
+                    </div>
+                  ))}
+                </div>
+              )}
             </li>
           );
         })}
       </ul>
-      <div className="row">
+      <div className="row wrap">
         <select
           aria-label="เพิ่ม builtin tool"
           value=""
@@ -199,21 +354,91 @@ function Tools({ draft, registry, onChange }: Props) {
             </option>
           ))}
         </select>
-        <button type="button" onClick={() => setDialog({})}>
+        <button type="button" onClick={() => setDialog({ kind: 'http' })}>
+          เพิ่ม HTTP tool
+        </button>
+        <button type="button" onClick={() => setDialog({ kind: 'mcp' })}>
+          เพิ่ม MCP server
+        </button>
+        <button type="button" onClick={() => setDialog({ kind: 'python' })}>
           เพิ่ม Python tool
         </button>
       </div>
       {!registry.python_tools.enabled && (
-        <p className="muted">Python tool ถูกปิดที่ backend (ต้องตั้ง ALLOW_PYTHON_TOOLS=1)</p>
+        <p className="hint">Python tool ถูกปิดโดยผู้ดูแลระบบ</p>
       )}
-      {dialog && (
+      {dialog?.kind === 'python' && (
         <PythonToolDialog
           initial={dialog.tool}
           takenRefs={names.filter((n) => n !== dialog.tool?.ref)}
-          onSave={savePython}
+          onSave={(tool) => saveTool(dialog.tool?.ref, tool)}
           onClose={() => setDialog(null)}
         />
       )}
+      {dialog?.kind === 'http' && (
+        <HttpToolDialog
+          initial={dialog.tool}
+          takenRefs={names.filter((n) => n !== dialog.tool?.ref)}
+          secrets={secrets}
+          allowedHosts={allowedHosts}
+          onSave={(tool) => saveTool(dialog.tool?.ref, tool)}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog?.kind === 'mcp' && (
+        <McpServerDialog
+          initial={dialog.choice}
+          takenNames={dialog.choice ? [] : [...names, ...Object.keys(draft.mcp_servers)]}
+          secrets={secrets}
+          allowedHosts={allowedHosts}
+          onSave={saveMcp}
+          onClose={() => setDialog(null)}
+        />
+      )}
+    </>
+  );
+}
+
+function MemorySection({ draft, onChange }: Props) {
+  const set = (index: number, patch: Partial<Spec['memory'][number]>) =>
+    onChange({ ...draft, memory: draft.memory.map((m, i) => (i === index ? { ...m, ...patch } : m)) });
+
+  return (
+    <>
+      <p className="muted">ข้อความที่ agent อ่านทุกครั้งก่อนเริ่มงาน เช่นข้อมูลบริษัท ศัพท์เฉพาะ หรือข้อตกลงของทีม</p>
+      {draft.memory.map((doc, index) => (
+        <fieldset key={index} className="card">
+          <label className="field">
+            ชื่อไฟล์
+            <input value={doc.name} onChange={(e) => set(index, { name: e.target.value })} />
+          </label>
+          <label className="field">
+            เนื้อหา
+            <textarea rows={6} value={doc.body} onChange={(e) => set(index, { body: e.target.value })} />
+          </label>
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => onChange({ ...draft, memory: draft.memory.filter((_, i) => i !== index) })}
+          >
+            ลบ
+          </button>
+        </fieldset>
+      ))}
+      <button
+        type="button"
+        onClick={() =>
+          onChange({
+            ...draft,
+            memory: [
+              ...draft.memory,
+              { name: draft.memory.length ? `NOTES-${draft.memory.length + 1}.md` : 'AGENTS.md', body: '# ข้อมูลที่ต้องรู้\n' },
+            ],
+          })
+        }
+      >
+        เพิ่ม memory
+      </button>
     </>
   );
 }
@@ -265,8 +490,8 @@ function Skills({ draft, onChange }: Props) {
   );
 }
 
-function Subagents({ draft, onChange }: Props) {
-  const names = draft.tools.filter((t) => t.kind !== 'mcp').map(toolName);
+function Subagents({ draft, connections, onChange }: Props) {
+  const names = callableNames(draft);
   const set = (index: number, patch: Partial<SubAgent>) =>
     onChange({ ...draft, subagents: draft.subagents.map((s, i) => (i === index ? { ...s, ...patch } : s)) });
 
@@ -290,9 +515,43 @@ function Subagents({ draft, onChange }: Props) {
             <textarea
               rows={4}
               value={sub.system_prompt ?? ''}
+              disabled={sub.mode === 'fork'}
               onChange={(e) => set(index, { system_prompt: e.target.value || null })}
             />
+            {sub.mode === 'fork' && <span className="hint">แบบ fork ใช้ system prompt ของตัวหลักเสมอ</span>}
           </label>
+          <div className="grid-2">
+            <label className="field">
+              Connection
+              <ConnectionSelect
+                connections={connections}
+                value={sub.connection}
+                emptyLabel="ใช้ของตัวหลัก"
+                onChange={(next) => set(index, { connection: next?.name ?? null })}
+              />
+            </label>
+            <label className="field">
+              Model
+              <input
+                value={sub.model ?? ''}
+                placeholder="ใช้ของตัวหลัก"
+                onChange={(e) => set(index, { model: e.target.value || null })}
+              />
+            </label>
+          </div>
+          {sub.connection && !sub.model && (
+            <p className="hint" style={{ marginTop: -6, marginBottom: 10 }}>
+              เลือก connection อื่นแล้ว ควรใส่ชื่อ model ของ connection นั้นด้วย
+            </p>
+          )}
+          <label className="field">
+            บริบทที่ส่งให้
+            <select value={sub.mode} onChange={(e) => set(index, { mode: e.target.value as SubAgent['mode'] })}>
+              <option value="isolated">แยก: เห็นเฉพาะงานที่ตัวหลักสั่ง</option>
+              <option value="fork">fork: เห็นบทสนทนาทั้งหมดของตัวหลัก (ทดลอง)</option>
+            </select>
+          </label>
+          <p className="section-label">Tool ที่ใช้ได้</p>
           <div className="row wrap">
             {names.length === 0 && <span className="muted">เพิ่ม tool ในการ์ด Tools ก่อน</span>}
             {names.map((name) => (
@@ -342,86 +601,6 @@ function Subagents({ draft, onChange }: Props) {
         เพิ่ม subagent
       </button>
     </>
-  );
-}
-
-// One input per property of a middleware's params schema. Anything it cannot draw stays in the JSON tab.
-function ParamField({
-  name,
-  schema,
-  value,
-  onChange,
-}: {
-  name: string;
-  schema: JsonSchema;
-  value: unknown;
-  onChange: (value: unknown) => void;
-}) {
-  const current = value ?? schema.default;
-  if (schema.type === 'boolean') {
-    return (
-      <label className="check">
-        <input type="checkbox" checked={current === true} onChange={(e) => onChange(e.target.checked)} />
-        {name}
-      </label>
-    );
-  }
-  if (schema.type === 'integer' || schema.type === 'number') {
-    return (
-      <label className="field">
-        {name}
-        <input
-          type="number"
-          min={schema.minimum}
-          value={typeof current === 'number' ? current : ''}
-          onChange={(e) => onChange(Number(e.target.value))}
-        />
-      </label>
-    );
-  }
-  if (schema.type === 'array' && schema.items?.enum) {
-    const picked = Array.isArray(current) ? (current as string[]) : [];
-    return (
-      <div className="row wrap" role="group" aria-label={name}>
-        <span className="muted">{name}</span>
-        {schema.items.enum.map((option) => (
-          <label key={option} className="check">
-            <input
-              type="checkbox"
-              checked={picked.includes(option)}
-              onChange={(e) =>
-                onChange(e.target.checked ? [...picked, option] : picked.filter((p) => p !== option))
-              }
-            />
-            {option}
-          </label>
-        ))}
-      </div>
-    );
-  }
-  if (schema.type === 'array') {
-    return (
-      <label className="field">
-        {name} (คั่นด้วย comma)
-        <input
-          value={Array.isArray(current) ? current.join(', ') : ''}
-          onChange={(e) =>
-            onChange(
-              e.target.value
-                .split(',')
-                .map((part) => part.trim())
-                .filter(Boolean),
-            )
-          }
-        />
-      </label>
-    );
-  }
-  return (
-    <label className="field">
-      {name}
-      <input value={typeof current === 'string' ? current : ''} onChange={(e) => onChange(e.target.value)} />
-    </label>
   );
 }
 
@@ -529,7 +708,7 @@ function JsonTab({ draft, onChange }: Props) {
   );
 }
 
-type SectionId = 'model' | 'instructions' | 'tools' | 'guardrails' | 'skills' | 'subagents' | 'limits';
+type SectionId = 'model' | 'instructions' | 'tools' | 'guardrails' | 'skills' | 'memory' | 'subagents' | 'limits';
 
 type Section = {
   id: SectionId;
@@ -548,7 +727,12 @@ const SECTIONS: Section[] = [
     id: 'model',
     title: 'Model',
     keys: ['model'],
-    summary: ({ draft }) => `${draft.model.connection ?? 'environment'} · ${draft.model.ref}`,
+    summary: ({ draft }) =>
+      draft.model.connection ? (
+        `${draft.model.connection} · ${draft.model.ref}`
+      ) : (
+        <span className="badge warn">ยังไม่ได้เลือก connection</span>
+      ),
     Body: ModelSection,
   },
   {
@@ -561,12 +745,11 @@ const SECTIONS: Section[] = [
   {
     id: 'tools',
     title: 'Tools',
-    keys: ['tools', 'hitl'],
+    keys: ['tools', 'hitl', 'mcp_servers'],
     summary: ({ draft }) =>
       draft.tools.length === 0
         ? none
-        : draft.tools.map((tool) => {
-            const name = toolName(tool);
+        : callableNames(draft).map((name) => {
             return (
               <span key={name} className="summary-line">
                 {name}
@@ -600,6 +783,13 @@ const SECTIONS: Section[] = [
     keys: ['skills'],
     summary: ({ draft }) => draft.skills.map((s) => s.name).join(', ') || none,
     Body: Skills,
+  },
+  {
+    id: 'memory',
+    title: 'Memory',
+    keys: ['memory'],
+    summary: ({ draft }) => draft.memory.map((m) => m.name).join(', ') || none,
+    Body: MemorySection,
   },
   {
     id: 'subagents',

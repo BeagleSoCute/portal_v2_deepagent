@@ -6,6 +6,7 @@ import { Sidebar } from './components/Sidebar';
 import { Audit } from './pages/Audit';
 import { Connections } from './pages/Connections';
 import { Home } from './pages/Home';
+import { Secrets } from './pages/Secrets';
 import { Workbench } from './pages/Workbench';
 
 function SignedIn() {
@@ -39,6 +40,7 @@ function SignedIn() {
             <Route path="/" element={<Home />} />
             <Route path="/agents/:id" element={<Workbench />} />
             <Route path="/connections" element={<Connections />} />
+            <Route path="/secrets" element={<Secrets />} />
             <Route path="/audit" element={<Audit />} />
             <Route path="*" element={<p className="page muted">ไม่พบหน้านี้</p>} />
           </Routes>

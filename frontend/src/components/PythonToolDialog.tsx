@@ -25,6 +25,8 @@ export function PythonToolDialog({
   onClose: () => void;
 }) {
   const [ref, setRef] = useState(initial?.ref ?? '');
+  const [description, setDescription] = useState(initial?.description ?? '');
+  const [timeout, setTimeoutS] = useState(initial?.timeout_s ?? 15);
   const [code, setCode] = useState(initial?.code ?? TEMPLATE);
   const [kwargs, setKwargs] = useState(initial ? '{}' : '{"name": "ทีม demo"}');
   const [problems, setProblems] = useState<string[]>([]);
@@ -64,7 +66,7 @@ export function PythonToolDialog({
     setBusy(true);
     setProblems([]);
     try {
-      setOutput(JSON.stringify(await api.runPython(code, args, 15), null, 2));
+      setOutput(JSON.stringify(await api.runPython(code, args, timeout), null, 2));
     } catch (error) {
       setProblems([messageOf(error)]);
     } finally {
@@ -85,18 +87,34 @@ export function PythonToolDialog({
     onSave({
       kind: 'python',
       ref,
-      description: initial?.description ?? '',
+      description: description.trim(),
       code,
       input_schema: null,
-      timeout_s: initial?.timeout_s ?? 15,
+      timeout_s: timeout,
     });
   }
 
   return (
     <Modal title={initial ? `แก้ Python tool: ${initial.ref}` : 'เพิ่ม Python tool'} wide onClose={onClose}>
+      <div className="grid-2">
+        <label className="field">
+          ชื่อ tool
+          <input value={ref} placeholder="price_quote" onChange={(e) => setRef(e.target.value)} />
+        </label>
+        <label className="field">
+          เวลารันสูงสุด (วินาที)
+          <input
+            type="number"
+            min={1}
+            max={120}
+            value={timeout}
+            onChange={(e) => setTimeoutS(Number(e.target.value) || 15)}
+          />
+        </label>
+      </div>
       <label className="field">
-        ชื่อ tool
-        <input value={ref} placeholder="price_quote" onChange={(e) => setRef(e.target.value)} />
+        คำอธิบาย (เว้นว่างได้ ระบบจะใช้ docstring ของ run แทน)
+        <input value={description} onChange={(e) => setDescription(e.target.value)} />
       </label>
       <label className="field">
         โค้ด (ต้องมี <code>def run(...)</code> พร้อม docstring)

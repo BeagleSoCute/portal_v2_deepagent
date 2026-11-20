@@ -316,6 +316,103 @@ textarea {
   font-size: 12px;
 }
 
+button.primary.danger-fill {
+  border-color: var(--danger-text);
+  background: var(--danger-text);
+  color: var(--surface);
+}
+
+.empty-inline {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 28px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-lg);
+  text-align: center;
+}
+
+.hint {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.section-label {
+  margin: 4px 0 8px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+/* A row of inputs that edits one item in a list: argument, header */
+.line {
+  display: grid;
+  gap: 8px;
+  align-items: start;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+
+.line + .line {
+  margin-top: 8px;
+}
+
+.line .field {
+  margin-bottom: 0;
+}
+
+.line-args {
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr) minmax(0, 0.8fr) auto;
+}
+
+.line-headers {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 0.8fr) minmax(0, 1.2fr) auto;
+}
+
+.line-wide {
+  grid-column: 1 / -1;
+}
+
+.line > button {
+  align-self: end;
+}
+
+@media (max-width: 640px) {
+  .line-args,
+  .line-headers {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+}
+
+.result-ok,
+.result-bad {
+  max-height: 220px;
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.result-ok {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.result-bad {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+
+.tool-extra {
+  flex-basis: 100%;
+  padding-top: 4px;
+}
+
 /* Shell: agents on the left, the open page on the right */
 
 .shell {
@@ -1008,6 +1105,19 @@ textarea {
 
 .setting-body .rows li {
   padding: 8px 10px;
+}
+
+/* The panel is narrow: name and details get the whole first line, controls go under them. */
+.setting-body .rows li .row-main {
+  flex-basis: 100%;
+}
+
+.setting-body .rows li > .ghost:last-of-type {
+  margin-left: auto;
+}
+
+.setting-body .row.wrap > select {
+  flex-basis: 100%;
 }
 
 .settings-foot {

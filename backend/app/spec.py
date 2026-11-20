@@ -78,7 +78,7 @@ class BuiltinTool(Strict):
 class HttpAuth(Strict):
     type: Literal["none", "bearer", "header"] = "none"
     secret_ref: str | None = Field(default=None, pattern=r"^[A-Z][A-Z0-9_]{0,63}$",
-                                   description="ชื่อ env var เท่านั้น ห้ามใส่ค่าจริง")
+                                   description="ชื่อ secret ในหน้า Secrets เท่านั้น ห้ามใส่ค่าจริง")
     header_name: str | None = Field(default=None, max_length=64)
 
 
@@ -142,7 +142,7 @@ class McpServer(Strict):
     url: str
     headers: dict[str, str] = Field(
         default_factory=dict,
-        description='ค่าที่ขึ้นต้นด้วย "secret:" จะถูกแทนด้วย env var ตอน runtime',
+        description='ค่าที่ขึ้นต้นด้วย "secret:" เช่น "secret:CRM_TOKEN" จะถูกแทนด้วยค่าจากหน้า Secrets ตอน runtime',
     )
     default_tool_timeout: float | None = Field(default=None, gt=0, le=300)
 

@@ -59,15 +59,46 @@ Agent ตัวอย่าง 4 ตัวถูกสร้างให้ต�
   แต่เดินครบทุก flow ของ UI: stream ข้อความ, เรียก tool, หยุดรออนุมัติ
 - **มี key หรือ gateway:** เพิ่ม connection ชนิด OpenAI-compatible, Anthropic หรือ Gemini แล้วกด "ทดสอบ"
 
+ทุก agent ต้องเลือก connection ที่สร้างในหน้า Connections บันทึกหรือแชทโดยไม่เลือกจะถูกปฏิเสธพร้อมบอกให้ไปเลือก
+หน้าเว็บไม่มีตัวเลือก "อ่านจาก environment" แล้ว เพราะ user ตั้ง env ของ server เองไม่ได้
+(backend ยังรองรับ spec ที่ไม่มี connection สำหรับรันผ่าน `cli.py` เท่านั้น)
+
 ## หน้าจอ
 
 | ส่วน | ทำอะไรได้ |
 |---|---|
-| แถบซ้าย | รายการ agent สลับได้ในคลิกเดียว, สร้าง agent, ลิงก์ไป Connections และ Audit, ผู้ใช้และปุ่มออกจากระบบ |
+| แถบซ้าย | รายการ agent สลับได้ในคลิกเดียว, สร้าง agent, ลิงก์ไป Connections, Secrets และ Audit, ผู้ใช้และปุ่มออกจากระบบ |
 | แชท (กลาง) | ทดลองคุยกับ agent ที่เปิดอยู่ เห็น tool ที่ถูกเรียก และการ์ดขออนุมัติพร้อมค่าที่จะส่ง |
-| ตั้งค่า (ขวา) | การ์ดสรุปของ Model, Instructions, Tools, Guardrails, Skills, Subagents และขีดจำกัด กดเพื่อเปิดฟอร์มแก้ · บันทึกเป็นเวอร์ชันใหม่, เวอร์ชัน (rollback), JSON, ลบ agent |
+| ตั้งค่า (ขวา) | การ์ดสรุป กดเพื่อเปิดฟอร์มแก้ · บันทึกเป็นเวอร์ชันใหม่, เวอร์ชัน (rollback), JSON, ลบ agent |
 | Connections | เพิ่ม, ทดสอบ, ตั้งให้ agent ทั้งหมด |
-| Audit | run ล่าสุดพร้อมแถวของแต่ละ run, การแก้ config, ปุ่มพิสูจน์ว่าแก้และลบแถวไม่ได้ |
+| Secrets | เก็บ token และ API key ที่ tool ใช้ login เข้าระบบอื่น เห็นว่า agent ตัวไหนใช้อยู่ |
+| Audit | run ล่าสุดพร้อมแถวของแต่ละ run, การแก้ config และ secret, ปุ่มพิสูจน์ว่าแก้และลบแถวไม่ได้ |
+
+### แต่ละการ์ดในแผงตั้งค่าแก้อะไรได้
+
+ทุกค่าใน AgentSpec แก้จากฟอร์มได้แล้ว ยกเว้น 2 ค่าที่ระบุไว้ท้ายตาราง
+
+| การ์ด | แก้อะไรได้ |
+|---|---|
+| Model | connection, ชื่อ model, temperature, ความยาวคำตอบสูงสุด |
+| Instructions | คำอธิบายสั้นและ system prompt |
+| Tools | builtin tool และค่าของมัน, HTTP tool, MCP server, Python tool, ต้องอนุมัติก่อนเรียกหรือไม่ (รายตัว รวมถึงแต่ละ tool ของ MCP) |
+| Guardrails | เปิดปิดและตั้งค่า guardrail จากรายการที่มี |
+| Skills | playbook แบบ markdown |
+| Memory | ข้อความที่ agent อ่านทุกครั้งก่อนเริ่มงาน เช่น AGENTS.md |
+| Subagents | ชื่อ, ใช้เมื่อไร, system prompt, connection และ model ของตัวเอง, บริบทที่เห็น (แยกหรือ fork), tool ที่ใช้ได้ |
+| ขีดจำกัด | จำนวน step และเวลาต่อ run |
+
+ยังแก้ได้เฉพาะใน JSON: `response_format` (บังคับรูปแบบคำตอบ) และ `backend_preset` (ที่เก็บไฟล์ของ agent)
+
+### HTTP tool และ MCP server
+
+- **HTTP tool:** กรอก method, URL (ใส่ `{ชื่อ}` ในจุดที่ต้องแทนค่า), วิธี login, และค่าที่ agent ต้องส่ง พร้อมเลือกว่าแต่ละค่าไปทาง URL, query string หรือ JSON body
+  มีปุ่ม "ลองเรียก" ยิงจริงหนึ่งครั้งก่อนเพิ่มเข้า agent
+- **MCP server:** กรอก URL และ header แล้วกด "เชื่อมต่อและดึงรายการ tool" เพื่อเลือกเฉพาะ tool ที่ให้ agent ใช้
+- **Token:** ทั้งสองแบบเลือก secret จากหน้า Secrets ไม่ต้องตั้ง env ของ server
+- **ปลายทางที่เรียกได้:** ยังเป็นนโยบายของ deployment (`HTTP_TOOL_ALLOWED_HOSTS` ใช้กับทั้ง HTTP tool และ MCP server ว่าง = บล็อกหมด)
+  ฟอร์มเตือนทันทีถ้าปลายทางยังไม่อยู่ในรายการ และบันทึก agent ไม่ได้จนกว่าผู้ดูแลระบบจะเพิ่ม
 
 แชทส่ง draft ที่ยังไม่บันทึกไปด้วย จึงลองการแก้ได้ก่อนบันทึกเป็นเวอร์ชัน การ์ดที่ถูกแก้จะมีขอบสีและจุดกำกับ
 
@@ -94,13 +125,15 @@ Agent ตัวอย่าง 4 ตัวถูกสร้างให้ต�
 - **Login:** ทุก API อยู่หลัง login หน้า playground และ audit แบบ HTML เดิมถูกลบ เพราะ frontend ใหม่แทนที่แล้ว
 - **Audit** เก็บใต้ `DATA_DIR` เหมือน store ตัวอื่น (ของเดิมเขียนลงโฟลเดอร์โค้ดเสมอ)
 - **`fpdf`** อยู่ในรายการ import ที่ Python tool ใช้ได้ตั้งแต่ต้น เพราะ agent ตัวอย่างใช้
+- **Secret ของ tool:** HTTP tool และ header ของ MCP อ้าง secret จากหน้า Secrets (ของเดิมต้องตั้ง env ของ server)
+  ชื่อที่ไม่มีในหน้า Secrets ยังลองอ่านจาก env เป็นทางสำรอง เพื่อให้ spec เก่าทำงานต่อได้
+- **MCP:** โหลด tool ผ่าน `langchain-mcp-adapters` เวอร์ชันปัจจุบันได้แล้ว (ของเดิมยังไม่ได้ติดตั้งและเรียก API แบบเก่า)
+  และใช้รายการปลายทางที่อนุญาตชุดเดียวกับ HTTP tool (ของเดิมเรียก URL ไหนก็ได้)
 
 ## ยังไม่ได้ทำ
 
-- **Login ทั้ง flow ยังไม่ได้ทดสอบกับ Portal จริง:** ทดสอบแล้วว่าไม่มี session เข้าไม่ได้ และ container คุยกับ Keycloak กับ Traefik ได้
-  แต่ยังไม่ได้ลงทะเบียน app ใน Portal จึงยังไม่เคย login สำเร็จจริงสักครั้ง
-- **Back-channel logout บนเครื่อง:** Keycloak ต้อง resolve `agents.localhost` ได้ ซึ่งต้องเพิ่ม alias `agents.localhost`
-  ให้ service `traefik` ใน `infra/docker-compose.yml` ของ app-portal ถ้าไม่เพิ่ม การ logout จาก Portal จะมีผลกับที่นี่เมื่อ access token หมดอายุ
+- **นโยบายของ deployment ยังอยู่ใน env:** `HTTP_TOOL_ALLOWED_HOSTS`, `ALLOW_PYTHON_TOOLS`, `PYTHON_TOOL_ALLOWED_IMPORTS`, `LLM_BASE_URL_ALLOWED_HOSTS`
+  แผนคือย้ายไปหน้า Admin settings ที่เฉพาะผู้ดูแลแก้ได้ (เฟส 3)
 - **แยกสิทธิ์:** ทุกคนที่มี role `access` แก้ agent, connection และ Python tool ได้เท่ากัน ยังไม่แยก "แก้ prompt" กับ "เพิ่ม tool"
 - **Python tool** ยังไม่ใช่ sandbox จริง ใน container มันรันด้วยสิทธิ์เดียวกับ service และออกเน็ตได้
   จึงปิดเป็นค่าเริ่มต้น (`ALLOW_PYTHON_TOOLS`) ดูเงื่อนไขใน [backend/app/registry/python_tools.py](backend/app/registry/python_tools.py)

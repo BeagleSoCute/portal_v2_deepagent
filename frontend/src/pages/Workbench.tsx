@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { api, ApiError, messageOf, type Connection, type Registry, type Spec } from '../api';
+import { api, ApiError, messageOf, type Connection, type Registry, type Secret, type Spec } from '../api';
 import { useAgents } from '../agents';
 import { Chat } from '../components/Chat';
 import { ConfigPanel } from '../components/ConfigPanel';
@@ -64,6 +64,7 @@ export function Workbench() {
   const [draft, setDraft] = useState<Spec | null>(null);
   const [registry, setRegistry] = useState<Registry | null>(null);
   const [connections, setConnections] = useState<Connection[]>([]);
+  const [secrets, setSecrets] = useState<Secret[]>([]);
   const [problems, setProblems] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [showVersions, setShowVersions] = useState(false);
@@ -79,11 +80,12 @@ export function Workbench() {
   useEffect(() => {
     setSaved(null);
     setDraft(null);
-    Promise.all([api.agent(id), api.registry(), api.connections()])
-      .then(([spec, reg, conns]) => {
+    Promise.all([api.agent(id), api.registry(), api.connections(), api.secrets()])
+      .then(([spec, reg, conns, secs]) => {
         load(spec);
         setRegistry(reg);
         setConnections(conns);
+        setSecrets(secs);
       })
       .catch((error) => setProblems([messageOf(error)]));
   }, [id, load]);
@@ -133,7 +135,7 @@ export function Workbench() {
         title={saved.name}
         subtitle={draft.description}
         version={saved.version}
-        needsConnection={connections.length === 0 && !draft.model.connection}
+        needsConnection={!draft.model.connection}
       />
       <ConfigPanel
         key={`settings-${id}`}
@@ -141,6 +143,7 @@ export function Workbench() {
         saved={saved}
         registry={registry}
         connections={connections}
+        secrets={secrets}
         resetKey={resetKey}
         nextVersion={Math.max(...versions) + 1}
         saving={saving}

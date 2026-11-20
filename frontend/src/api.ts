@@ -7,8 +7,24 @@ export type PythonTool = {
   input_schema: unknown;
   timeout_s: number;
 };
-export type HttpTool = { kind: 'http'; ref: string; description: string; spec: unknown };
+export type HttpAuth = { type: 'none' | 'bearer' | 'header'; secret_ref: string | null; header_name: string | null };
+export type HttpToolSpec = {
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  url_template: string;
+  auth: HttpAuth;
+  input_schema: JsonSchema;
+  query_params: string[];
+  body_params: string[];
+  timeout_s: number;
+};
+export type HttpTool = { kind: 'http'; ref: string; description: string; spec: HttpToolSpec };
 export type McpTool = { kind: 'mcp'; server: string; include_tools: string[]; exclude_tools: string[] };
+export type McpServer = {
+  transport: 'http' | 'sse';
+  url: string;
+  headers: Record<string, string>;
+  default_tool_timeout: number | null;
+};
 export type Tool = BuiltinTool | PythonTool | HttpTool | McpTool;
 
 export type Skill = { name: string; description: string; body: string };
@@ -34,7 +50,7 @@ export type Spec = {
   skills: Skill[];
   memory: { name: string; body: string }[];
   tools: Tool[];
-  mcp_servers: Record<string, unknown>;
+  mcp_servers: Record<string, McpServer>;
   subagents: SubAgent[];
   middleware: MiddlewareEntry[];
   hitl: { interrupt_on: Record<string, boolean> };
@@ -76,6 +92,8 @@ export type ConnectionInput = {
 
 export type JsonSchema = {
   type?: string;
+  description?: string;
+  required?: string[];
   properties?: Record<string, JsonSchema>;
   items?: JsonSchema;
   enum?: string[];
@@ -85,10 +103,26 @@ export type JsonSchema = {
 
 export type Registry = {
   connection_kinds: { ref: string; label: string }[];
-  tools: { kind: 'builtin'; ref: string; label: string; doc: string }[];
+  tools: { kind: 'builtin'; ref: string; label: string; doc: string; params_schema: JsonSchema | null }[];
+  /** Hosts an admin allows HTTP tools and MCP servers to call. Empty means none. */
+  http_tools: { allowed_hosts: string[] };
   python_tools: { enabled: boolean; allowed_imports: string[]; note: string };
   middleware: { ref: string; label: string; note: string; params_schema: JsonSchema }[];
 };
+
+export type Secret = {
+  name: string;
+  description: string;
+  value_masked: string;
+  updated_at: string;
+  /** Agents whose active version refers to this secret. */
+  used_by: string[];
+};
+
+export type SecretInput = { name: string; description: string; value?: string | null };
+
+export type ToolTestResult = { ok: boolean; result?: string; error?: string };
+export type McpToolInfo = { name: string; description: string };
 
 export type AuditRun = {
   request_id: string;
@@ -207,6 +241,16 @@ export const api = {
     ),
   applyConnection: (id: string) =>
     call<{ updated: { name: string; version: number }[] }>(`/api/connections/${id}/apply-to-all`, 'POST', {}),
+
+  secrets: () => call<Secret[]>('/api/secrets'),
+  createSecret: (input: SecretInput) => call<Secret>('/api/secrets', 'POST', input),
+  updateSecret: (name: string, input: SecretInput) => call<Secret>(`/api/secrets/${name}`, 'PUT', input),
+  deleteSecret: (name: string) => call<unknown>(`/api/secrets/${name}`, 'DELETE'),
+
+  testHttpTool: (spec: HttpToolSpec, args: Record<string, unknown>) =>
+    call<ToolTestResult>('/api/tools/http/test', 'POST', { spec, args }),
+  listMcpTools: (server: McpServer) =>
+    call<{ ok: boolean; tools?: McpToolInfo[]; error?: string }>('/api/tools/mcp/list', 'POST', { server }),
 
   checkPython: (code: string) =>
     call<{ enabled: boolean; ok: boolean; problems: string[]; input_schema: unknown; description: string }>(
