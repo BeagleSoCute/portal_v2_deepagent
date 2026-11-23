@@ -408,6 +408,32 @@ button.primary.danger-fill {
   color: var(--danger-text);
 }
 
+.conn-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: -4px 0 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  background: var(--bg);
+  font-size: 13px;
+}
+
+.conn-facts > div {
+  display: flex;
+  gap: 10px;
+}
+
+.conn-facts dt {
+  min-width: 64px;
+  color: var(--muted);
+}
+
+.conn-facts dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .tool-extra {
   flex-basis: 100%;
   padding-top: 4px;

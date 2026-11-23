@@ -52,12 +52,13 @@ docker compose up -d --build --wait
 
 ### ครั้งแรก: ตั้ง LLM
 
-Agent ตัวอย่าง 4 ตัวถูกสร้างให้ตอน backend เริ่มทำงาน แต่ยังตอบไม่ได้จนกว่าจะมี connection
+Agent ตัวอย่าง 2 ตัว (`quote-desk` และ `pdf-generator`) ถูกสร้างให้ตอน backend เริ่มทำงาน แต่ยังตอบไม่ได้จนกว่าจะมี connection
 
-- **ไม่มี API key:** หน้า Connections กด "เพิ่ม mock connection สำหรับ demo" แล้วกด "ใช้กับ agent ทั้งหมด"
-  mock model ตอบตามกฎตายตัว ([backend/app/mock_llm.py](backend/app/mock_llm.py)) ไม่ได้คิดเอง
-  แต่เดินครบทุก flow ของ UI: stream ข้อความ, เรียก tool, หยุดรออนุมัติ
-- **มี key หรือ gateway:** เพิ่ม connection ชนิด OpenAI-compatible, Anthropic หรือ Gemini แล้วกด "ทดสอบ"
+- หน้า **LLM Connections** กด "เพิ่ม connection" ใส่ Base URL, model และ API key ของ OpenAI-compatible, Anthropic หรือ Gemini แล้วกด "ทดสอบ"
+- กด "ใช้กับ agent ทั้งหมด" หรือเลือก connection ในการ์ด Model ของแต่ละ agent
+
+สำหรับนักพัฒนา: connection ชนิด `mock` ([backend/app/mock_llm.py](backend/app/mock_llm.py)) ยังใช้ได้ผ่าน API เพื่อทดสอบโดยไม่มี key แต่ไม่แสดงในหน้าเว็บ
+เช่นเดียวกับ builtin tool `mock_*` ที่ไม่เสนอในหน้าเว็บ
 
 ทุก agent ต้องเลือก connection ที่สร้างในหน้า Connections บันทึกหรือแชทโดยไม่เลือกจะถูกปฏิเสธพร้อมบอกให้ไปเลือก
 หน้าเว็บไม่มีตัวเลือก "อ่านจาก environment" แล้ว เพราะ user ตั้ง env ของ server เองไม่ได้
@@ -104,14 +105,13 @@ Agent ตัวอย่าง 4 ตัวถูกสร้างให้ต�
 
 ## ลำดับ demo ที่แนะนำ
 
-ข้อความด้านล่างใช้ได้กับ mock model
+ต้องมี LLM connection จริงก่อน
 
-1. เลือก `support-triage` จากแถบซ้าย พิมพ์ `ลูกค้า cust-8842 แจ้งว่าล็อกอินไม่ได้` แชทจะหยุดรออนุมัติก่อนเรียก `mock_crm_lookup`
-   กดอนุมัติ ผลที่ได้มีอีเมลและเบอร์โทรถูกปิดเป็น `[REDACTED]` จาก guardrail
-2. เปิดการ์ด Tools ทางขวา เอาเครื่องหมาย "ต้องอนุมัติ" ออก กด "ห้องใหม่" แล้วส่งข้อความเดิม คราวนี้ไม่หยุดถาม โดยยังไม่ได้บันทึก
-3. กด "เพิ่ม Python tool" ตั้งชื่อ `greet_user` กด "ลองรัน" แล้ว "เพิ่มเข้า agent" จากนั้นพิมพ์ `greet user สมชาย`
+1. เลือก `quote-desk` จากแถบซ้าย พิมพ์ `ขอราคาแพ็กเกจ pro 60 seats สัญญา 12 เดือน` agent จะเรียก Python tool `price_quote` คำนวณราคา
+2. เปิดการ์ด Tools ทางขวา ติ๊ก "ต้องอนุมัติ" ที่ `price_quote` กด "ห้องใหม่" แล้วส่งข้อความเดิม คราวนี้แชทหยุดรออนุมัติก่อน โดยยังไม่ได้บันทึก
+3. กด "เพิ่ม Python tool" ตั้งชื่อ `greet_user` กด "ลองรัน" แล้ว "เพิ่มเข้า agent" จากนั้นพิมพ์ `ทักทายสมชายหน่อย`
 4. กด "บันทึก v…" แล้วเปิด "เวอร์ชัน" ที่ท้ายแผงตั้งค่าเพื่อ rollback
-5. เลือก `pdf-generator` พิมพ์ `create pdf report: Q1 sales 120, Q2 sales 150` จะได้ปุ่มดาวน์โหลดไฟล์
+5. เลือก `pdf-generator` พิมพ์ `ทำรายงาน PDF ยอดขาย Q1 120 และ Q2 150` จะได้ปุ่มดาวน์โหลดไฟล์
 6. เปิดหน้า Audit ดู run, tool call และการอนุมัติที่เพิ่งทำ
 
 ## ที่แก้จาก POC
@@ -121,7 +121,7 @@ Agent ตัวอย่าง 4 ตัวถูกสร้างให้ต�
 - **event `interrupt`:** ส่ง `action_requests` เป็น JSON จริง UI จึงแสดงชื่อ tool และ args ที่รออนุมัติได้
 - **Guardrails 3 ตัว:** `tool_denylist` และ `tool_call_log` อ่านชื่อ tool ผิดที่ ส่วน `pii_redaction` ไม่เคยปิดข้อมูลจริง
   และ middleware สองตัวขึ้นไปใน agent เดียวกันทำให้สร้าง agent ไม่ได้ แก้ครบแล้ว
-- **Connection ชนิด `mock`:** สำหรับ demo โดยไม่มี key
+- **Connection ชนิด `mock`:** สำหรับนักพัฒนาทดสอบผ่าน API โดยไม่มี key ไม่แสดงในหน้าเว็บ
 - **Login:** ทุก API อยู่หลัง login หน้า playground และ audit แบบ HTML เดิมถูกลบ เพราะ frontend ใหม่แทนที่แล้ว
 - **Audit** เก็บใต้ `DATA_DIR` เหมือน store ตัวอื่น (ของเดิมเขียนลงโฟลเดอร์โค้ดเสมอ)
 - **`fpdf`** อยู่ในรายการ import ที่ Python tool ใช้ได้ตั้งแต่ต้น เพราะ agent ตัวอย่างใช้

@@ -117,11 +117,12 @@ def get_registry() -> dict[str, Any]:
     """ฟอร์มฝั่ง UI generate ตัวเองจากอันนี้ — เพิ่ม tool ในโค้ดแล้ว UI มีตัวเลือกใหม่เอง"""
     return {
         "connections": [c.public() for c in connections.list()],
-        # "env" อ่าน key จาก server ซึ่ง user ตั้งเองไม่ได้ จึงไม่เสนอในหน้าเว็บ
-        "connection_kinds": [{"ref": k, "label": v} for k, v in KIND_LABELS.items() if k != "env"],
+        # "env" อ่าน key จาก server ซึ่ง user ตั้งเองไม่ได้ และ "mock" มีไว้ทดสอบตอนพัฒนา จึงไม่เสนอในหน้าเว็บ
+        "connection_kinds": [{"ref": k, "label": v} for k, v in KIND_LABELS.items() if k not in ("env", "mock")],
         "http_tools": {"allowed_hosts": sorted(tool_registry.allowed_hosts())},
         "models": model_registry.describe(),
-        "tools": tool_registry.describe(),
+        # tool ที่คืนข้อมูลสมมติ (mock_*) ใช้ได้กับ agent ที่มีอยู่แล้ว แต่ไม่เสนอให้เพิ่มใหม่
+        "tools": [t for t in tool_registry.describe() if not t["ref"].startswith("mock_")],
         "python_tools": python_tools.describe(),
         "middleware": mw_registry.describe(),
         "backend_presets": [
@@ -375,6 +376,32 @@ def apply_connection_to_all(cid: str, body: ConnectionTest) -> dict[str, Any]:
         updated.append({"id": saved.id, "name": saved.name, "version": saved.version})
     factory.invalidate()
     return {"connection": conn.name, "updated": updated}
+
+
+class ConnectionDraftTest(ConnectionInput):
+    """ฟอร์มที่ยังไม่บันทึก · id = connection เดิมที่กำลังแก้ (api_key ว่าง = ใช้ key เดิม)"""
+
+    id: str | None = None
+    model: str = ""
+
+
+@api.post("/connections/test")
+async def test_connection_draft(body: ConnectionDraftTest) -> dict[str, Any]:
+    """ยิงจริงหนึ่งครั้งจากค่าในฟอร์ม ให้ user รู้ว่า base_url + key ใช้ได้ก่อนกดบันทึก"""
+    from .connections import Connection
+    from . import crypto
+
+    key_enc = crypto.encrypt(body.api_key) if body.api_key else ""
+    if not key_enc and body.id:
+        try:
+            key_enc = connections.get(body.id).api_key_enc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+    draft = Connection(
+        id=body.id or "draft", name=body.name, kind=body.kind, base_url=body.base_url or None,
+        default_model=body.default_model, extra_headers=body.extra_headers, api_key_enc=key_enc,
+    )
+    return await asyncio.to_thread(test_connection, draft, body.model)
 
 
 @api.post("/connections/{cid}/test")

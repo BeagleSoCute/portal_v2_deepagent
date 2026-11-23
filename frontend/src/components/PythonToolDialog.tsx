@@ -28,7 +28,7 @@ export function PythonToolDialog({
   const [description, setDescription] = useState(initial?.description ?? '');
   const [timeout, setTimeoutS] = useState(initial?.timeout_s ?? 15);
   const [code, setCode] = useState(initial?.code ?? TEMPLATE);
-  const [kwargs, setKwargs] = useState(initial ? '{}' : '{"name": "ทีม demo"}');
+  const [kwargs, setKwargs] = useState(initial ? '{}' : '{"name": "สมชาย"}');
   const [problems, setProblems] = useState<string[]>([]);
   const [output, setOutput] = useState('');
   const [busy, setBusy] = useState(false);

@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react';
+import { Link } from 'react-router-dom';
 import {
   api,
   type Connection,
@@ -86,13 +87,29 @@ function ModelSection({ draft, connections, onChange }: Props) {
       </label>
       {!model.connection && (
         <p className="field-error">
-          {connections.length === 0
-            ? 'ยังไม่มี connection ให้เพิ่มในหน้า Connections ก่อน'
-            : 'เลือก connection ก่อน agent จะตอบได้'}
+          {connections.length === 0 ? (
+            <>
+              ยังไม่มี connection เพิ่ม Base URL และ API key ในหน้า <Link to="/connections">LLM Connections</Link>
+            </>
+          ) : (
+            'เลือก connection ก่อน agent จะตอบได้'
+          )}
         </p>
       )}
       {model.connection && !chosen && (
-        <p className="field-error">ไม่พบ connection ชื่อ {model.connection} ให้สร้างในหน้า Connections ก่อน</p>
+        <p className="field-error">ไม่พบ connection ชื่อ {model.connection} ให้เพิ่มในหน้า LLM Connections</p>
+      )}
+      {chosen && (
+        <dl className="conn-facts">
+          <div>
+            <dt>Base URL</dt>
+            <dd>{chosen.base_url ? <code>{chosen.base_url}</code> : <span className="muted">ค่าเริ่มต้นของ {chosen.kind_label}</span>}</dd>
+          </div>
+          <div>
+            <dt>API key</dt>
+            <dd>{chosen.has_key ? <code>{chosen.api_key_masked}</code> : <span className="muted">ไม่มี</span>}</dd>
+          </div>
+        </dl>
       )}
       <label className="field">
         Model

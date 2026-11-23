@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { Link } from 'react-router-dom';
 import { api, messageOf, type Secret, type SecretInput } from '../api';
 import { Modal } from '../components/Modal';
 import { Problems } from '../components/Problems';
@@ -114,10 +115,12 @@ export function Secrets() {
     <main className="page">
       <div className="page-head">
         <div>
-          <h1>Secrets</h1>
+          <h1>Tool secrets</h1>
           <p className="muted">
-            token และ API key ที่ tool ใช้ login เข้าระบบอื่น ถูกเข้ารหัสก่อนเก็บ และไม่ถูกส่งกลับมาที่ browser
-            agent อ้างถึงด้วยชื่อเท่านั้น
+            token ที่ HTTP tool และ MCP server ใช้ login เข้าระบบอื่น เช่น CRM ถูกเข้ารหัสก่อนเก็บ และไม่ถูกส่งกลับมาที่ browser
+          </p>
+          <p className="muted">
+            Base URL และ API key ของ LLM ไม่ได้ตั้งที่นี่ ตั้งในหน้า <Link to="/connections">LLM Connections</Link>
           </p>
         </div>
         <button type="button" className="primary" onClick={() => setDialog({})}>

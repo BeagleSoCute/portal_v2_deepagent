@@ -232,6 +232,14 @@ export const api = {
 
   connections: () => call<Connection[]>('/api/connections'),
   createConnection: (input: ConnectionInput) => call<Connection>('/api/connections', 'POST', input),
+  /** An empty api_key keeps the stored key. */
+  updateConnection: (id: string, input: ConnectionInput) => call<Connection>(`/api/connections/${id}`, 'PUT', input),
+  testConnectionDraft: (input: ConnectionInput & { id: string | null }) =>
+    call<{ ok: boolean; elapsed_s: number; reply_preview?: string; error?: string }>(
+      '/api/connections/test',
+      'POST',
+      input,
+    ),
   deleteConnection: (id: string) => call<unknown>(`/api/connections/${id}`, 'DELETE'),
   testConnection: (id: string) =>
     call<{ ok: boolean; elapsed_s: number; reply_preview?: string; error?: string }>(

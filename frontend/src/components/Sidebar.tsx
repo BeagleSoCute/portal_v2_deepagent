@@ -32,8 +32,8 @@ export function Sidebar({ me }: { me: Me }) {
       </nav>
 
       <nav className="side-nav" aria-label="เมนูอื่น">
-        <NavLink to="/connections">Connections</NavLink>
-        <NavLink to="/secrets">Secrets</NavLink>
+        <NavLink to="/connections">LLM Connections</NavLink>
+        <NavLink to="/secrets">Tool secrets</NavLink>
         <NavLink to="/audit">Audit</NavLink>
       </nav>
 
