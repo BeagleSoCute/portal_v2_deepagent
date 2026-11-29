@@ -7,7 +7,6 @@ import {
   type McpTool,
   type PythonTool,
   type Registry,
-  type Secret,
   type Skill,
   type Spec,
   type SubAgent,
@@ -15,6 +14,7 @@ import {
 } from '../api';
 import { HttpToolDialog } from './HttpToolDialog';
 import { McpServerDialog, type McpChoice } from './McpServerDialog';
+import { ModelSelect } from './ModelSelect';
 import { Modal } from './Modal';
 import { ParamField } from './ParamField';
 import { Problems } from './Problems';
@@ -24,7 +24,6 @@ type Props = {
   draft: Spec;
   registry: Registry;
   connections: Connection[];
-  secrets: Secret[];
   onChange: (next: Spec) => void;
 };
 
@@ -113,10 +112,10 @@ function ModelSection({ draft, connections, onChange }: Props) {
       )}
       <label className="field">
         Model
-        <input
+        <ModelSelect
+          connection={chosen?.name ?? null}
           value={model.ref}
-          placeholder={chosen?.default_model || 'gpt-4o'}
-          onChange={(e) => onChange({ ...draft, model: { ...model, ref: e.target.value } })}
+          onChange={(ref) => onChange({ ...draft, model: { ...model, ref } })}
         />
       </label>
       <div className="grid-2">
@@ -204,7 +203,7 @@ type ToolDialog =
   | { kind: 'http'; tool?: HttpTool }
   | { kind: 'mcp'; choice?: McpChoice };
 
-function Tools({ draft, registry, secrets, onChange }: Props) {
+function Tools({ draft, registry, onChange }: Props) {
   const [dialog, setDialog] = useState<ToolDialog | null>(null);
   const names = draft.tools.map(toolName);
   const available = registry.tools.filter((t) => !names.includes(t.ref));
@@ -396,7 +395,6 @@ function Tools({ draft, registry, secrets, onChange }: Props) {
         <HttpToolDialog
           initial={dialog.tool}
           takenRefs={names.filter((n) => n !== dialog.tool?.ref)}
-          secrets={secrets}
           allowedHosts={allowedHosts}
           onSave={(tool) => saveTool(dialog.tool?.ref, tool)}
           onClose={() => setDialog(null)}
@@ -406,7 +404,6 @@ function Tools({ draft, registry, secrets, onChange }: Props) {
         <McpServerDialog
           initial={dialog.choice}
           takenNames={dialog.choice ? [] : [...names, ...Object.keys(draft.mcp_servers)]}
-          secrets={secrets}
           allowedHosts={allowedHosts}
           onSave={saveMcp}
           onClose={() => setDialog(null)}
@@ -549,10 +546,11 @@ function Subagents({ draft, connections, onChange }: Props) {
             </label>
             <label className="field">
               Model
-              <input
+              <ModelSelect
+                connection={sub.connection ?? draft.model.connection}
                 value={sub.model ?? ''}
-                placeholder="ใช้ของตัวหลัก"
-                onChange={(e) => set(index, { model: e.target.value || null })}
+                emptyLabel={sub.connection ? 'เลือก model' : `ใช้ของตัวหลัก${draft.model.ref ? ` (${draft.model.ref})` : ''}`}
+                onChange={(next) => set(index, { model: next || null })}
               />
             </label>
           </div>
@@ -836,6 +834,7 @@ export function ConfigPanel({
   onDiscard,
   onVersions,
   onDelete,
+  isNew = false,
   ...props
 }: Props & {
   saved: Spec;
@@ -848,6 +847,8 @@ export function ConfigPanel({
   onDiscard: () => void;
   onVersions: () => void;
   onDelete: () => void;
+  /** An AI draft that has never been saved: the button creates the agent. */
+  isNew?: boolean;
 }) {
   const [open, setOpen] = useState<SectionId | null>(null);
   const [showJson, setShowJson] = useState(false);
@@ -869,8 +870,8 @@ export function ConfigPanel({
               ยกเลิก
             </button>
           )}
-          <button type="button" className="primary" disabled={!dirty || saving} onClick={onSave}>
-            บันทึก v{nextVersion}
+          <button type="button" className="primary" disabled={(!dirty && !isNew) || saving} onClick={onSave}>
+            {isNew ? 'สร้าง agent' : `บันทึก v${nextVersion}`}
           </button>
         </div>
       </div>
@@ -908,14 +909,16 @@ export function ConfigPanel({
       </div>
 
       <div className="settings-foot">
-        <button type="button" className="ghost" onClick={onVersions}>
-          เวอร์ชัน
-        </button>
+        {!isNew && (
+          <button type="button" className="ghost" onClick={onVersions}>
+            เวอร์ชัน
+          </button>
+        )}
         <button type="button" className="ghost" onClick={() => setShowJson(true)}>
           JSON
         </button>
         <button type="button" className="ghost danger" onClick={onDelete}>
-          ลบ agent
+          {isNew ? 'ทิ้งร่างนี้' : 'ลบ agent'}
         </button>
       </div>
 

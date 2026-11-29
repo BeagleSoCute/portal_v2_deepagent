@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
-import { api, messageOf, type HttpTool, type HttpToolSpec, type JsonSchema, type Secret } from '../api';
+import { api, messageOf, type HttpTool, type HttpToolSpec, type JsonSchema } from '../api';
+import { HostNotice } from './HostNotice';
 import { Modal } from './Modal';
 import { Problems } from './Problems';
 
@@ -78,14 +78,12 @@ function castArg(type: ArgType, raw: string): unknown {
 export function HttpToolDialog({
   initial,
   takenRefs,
-  secrets,
   allowedHosts,
   onSave,
   onClose,
 }: {
   initial?: HttpTool;
   takenRefs: string[];
-  secrets: Secret[];
   allowedHosts: string[];
   onSave: (tool: HttpTool) => void;
   onClose: () => void;
@@ -107,7 +105,6 @@ export function HttpToolDialog({
   } catch {
     host = '';
   }
-  const hostAllowed = host !== '' && allowedHosts.includes(host);
 
   function setArg(index: number, patch: Partial<Arg>) {
     setArgs(args.map((a, i) => (i === index ? { ...a, ...patch } : a)));
@@ -134,8 +131,6 @@ export function HttpToolDialog({
     }
     const names = args.map((a) => a.name);
     if (new Set(names).size !== names.length) out.push('ชื่อ argument ซ้ำกัน');
-    if (base.auth.type !== 'none' && !base.auth.secret_ref) out.push('เลือก secret ที่ใช้ login');
-    if (base.auth.type === 'header' && !base.auth.header_name) out.push('ใส่ชื่อ header ที่ใช้ส่ง secret');
     return out;
   }
 
@@ -220,69 +215,7 @@ export function HttpToolDialog({
           <p className="hint">ใส่ {'{ชื่อ}'} ในที่ที่ต้องแทนด้วยค่าจาก agent เช่น /customers/{'{customer_id}'}</p>
         </div>
       </div>
-      {host && !hostAllowed && (
-        <p className="notice" style={{ margin: '10px 0' }}>
-          ปลายทาง <code>{host}</code> ยังไม่อยู่ในรายการที่ผู้ดูแลระบบอนุญาต tool นี้จะเรียกไม่ได้จนกว่าจะเพิ่ม
-          {allowedHosts.length > 0 && <> (ตอนนี้อนุญาต: {allowedHosts.join(', ')})</>}
-        </p>
-      )}
-
-      <p className="section-label" style={{ marginTop: 14 }}>
-        Login
-      </p>
-      <div className="grid-2">
-        <label className="field">
-          วิธีส่ง secret
-          <select
-            value={base.auth.type}
-            onChange={(e) =>
-              setBase({ ...base, auth: { ...base.auth, type: e.target.value as HttpToolSpec['auth']['type'] } })
-            }
-          >
-            <option value="none">ไม่ต้อง login</option>
-            <option value="bearer">Authorization: Bearer</option>
-            <option value="header">Header อื่น</option>
-          </select>
-        </label>
-        {base.auth.type !== 'none' && (
-          <label className="field">
-            Secret
-            <select
-              value={base.auth.secret_ref ?? ''}
-              onChange={(e) => setBase({ ...base, auth: { ...base.auth, secret_ref: e.target.value || null } })}
-            >
-              <option value="">เลือก secret</option>
-              {secrets.map((s) => (
-                <option key={s.name} value={s.name}>
-                  {s.name}
-                </option>
-              ))}
-              {base.auth.secret_ref && !secrets.some((s) => s.name === base.auth.secret_ref) && (
-                <option value={base.auth.secret_ref}>{base.auth.secret_ref} (ยังไม่มีในหน้า Secrets)</option>
-              )}
-            </select>
-          </label>
-        )}
-        {base.auth.type === 'header' && (
-          <label className="field">
-            ชื่อ header
-            <input
-              value={base.auth.header_name ?? ''}
-              placeholder="X-API-Key"
-              onChange={(e) => setBase({ ...base, auth: { ...base.auth, header_name: e.target.value || null } })}
-            />
-          </label>
-        )}
-      </div>
-      {base.auth.type !== 'none' && secrets.length === 0 && (
-        <p className="hint" style={{ marginTop: -6, marginBottom: 12 }}>
-          ยังไม่มี secret{' '}
-          <Link to="/secrets" target="_blank">
-            เพิ่มในหน้า Secrets
-          </Link>{' '}
-          แล้วเปิด dialog นี้ใหม่
-        </p>
-      )}
+      <HostNotice host={host} allowedHosts={allowedHosts} what="HTTP tool" />
 
       <p className="section-label">ค่าที่ agent ต้องส่งมา</p>
       {args.length === 0 && <p className="hint">ยังไม่มี ถ้า API ไม่ต้องรับค่าอะไร ข้ามส่วนนี้ได้</p>}

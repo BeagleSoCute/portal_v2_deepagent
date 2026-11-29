@@ -175,8 +175,14 @@ def build_chat_model(
     *,
     temperature: float | None = None,
     max_tokens: int | None = None,
+    timeout: float | None = None,
+    max_retries: int | None = None,
+    reasoning_effort: str | None = None,
 ) -> Any:
-    """Connection + ชื่อ model -> chat model instance."""
+    """Connection + ชื่อ model -> chat model instance.
+
+    timeout/max_retries ว่าง = ใช้ค่า default ของ library (ใช้กับการรัน agent)
+    """
     from urllib.parse import urlparse
 
     if conn.kind == "mock":
@@ -201,6 +207,10 @@ def build_chat_model(
         kwargs["temperature"] = temperature
     if max_tokens is not None:
         kwargs["max_tokens"] = max_tokens
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    if max_retries is not None:
+        kwargs["max_retries"] = max_retries
 
     if conn.kind == "env":
         from langchain.chat_models import init_chat_model
@@ -218,6 +228,9 @@ def build_chat_model(
             kwargs["base_url"] = conn.base_url
         if conn.extra_headers:
             kwargs["default_headers"] = conn.extra_headers
+        if reasoning_effort:
+            # ใช้กับ model ที่คิดก่อนตอบ ตัวที่ไม่รองรับบาง gateway จะตอบ 400 ผู้เรียกต้องลองใหม่โดยไม่ส่ง
+            kwargs["reasoning_effort"] = reasoning_effort
         return ChatOpenAI(model=name, api_key=key, **kwargs)
 
     if conn.kind == "anthropic":
@@ -237,6 +250,62 @@ def build_chat_model(
         return ChatGoogleGenerativeAI(model=name, google_api_key=key, **kwargs)
 
     raise RuntimeError(f"ไม่รู้จัก connection kind '{conn.kind}'")
+
+
+_MODELS_CACHE: dict[str, tuple[float, list[str]]] = {}
+MODELS_CACHE_S = 300
+
+
+def list_models(conn: Connection) -> list[str]:
+    """รายชื่อ model ที่ key นี้ใช้ได้ ถามจาก provider/gateway ตรง ๆ ให้ UI ทำ dropdown
+
+    ตัด embedding model ออกเพราะ agent ใช้แชทไม่ได้ cache ไว้สั้น ๆ ต่อ connection
+    แก้ connection (updated_at เปลี่ยน) แล้ว cache ใหม่เอง
+    """
+    import time
+    from urllib.parse import urlparse
+
+    import httpx
+
+    if conn.kind in ("env", "mock"):
+        return []
+    cache_key = f"{conn.id}:{conn.updated_at}"
+    hit = _MODELS_CACHE.get(cache_key)
+    if hit and time.monotonic() - hit[0] < MODELS_CACHE_S:
+        return hit[1]
+
+    allowed = _allowed_base_hosts()
+    if allowed and conn.base_url and (urlparse(conn.base_url).hostname or "").lower() not in allowed:
+        raise RuntimeError("base_url ไม่อยู่ใน LLM_BASE_URL_ALLOWED_HOSTS ของ deployment นี้")
+    key = conn.api_key()
+    if not key:
+        raise RuntimeError("connection นี้ยังไม่ได้ใส่ API key")
+
+    headers = dict(conn.extra_headers)
+    if conn.kind == "openai_compatible":
+        url = (conn.base_url or "https://api.openai.com/v1").rstrip("/") + "/models"
+        headers["Authorization"] = f"Bearer {key}"
+    elif conn.kind == "anthropic":
+        url = (conn.base_url or "https://api.anthropic.com").rstrip("/") + "/v1/models?limit=1000"
+        headers.update({"x-api-key": key, "anthropic-version": "2023-06-01"})
+    elif conn.kind == "google_genai":
+        url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"
+        headers["x-goog-api-key"] = key
+    else:
+        return []
+
+    resp = httpx.get(url, headers=headers, timeout=15)
+    if resp.status_code >= 400:
+        raise RuntimeError(f"ขอรายชื่อ model ไม่สำเร็จ (HTTP {resp.status_code})")
+    body = resp.json()
+    if conn.kind == "google_genai":
+        names = [m.get("name", "").removeprefix("models/") for m in body.get("models", [])
+                 if "generateContent" in (m.get("supportedGenerationMethods") or [])]
+    else:
+        names = [str(m.get("id", "")) for m in body.get("data", []) if isinstance(m, dict)]
+    models = sorted({n for n in names if n and "embed" not in n.lower()})
+    _MODELS_CACHE[cache_key] = (time.monotonic(), models)
+    return models
 
 
 def test_connection(conn: Connection, model_name: str = "") -> dict[str, Any]:

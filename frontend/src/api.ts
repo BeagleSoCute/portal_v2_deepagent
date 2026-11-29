@@ -110,18 +110,42 @@ export type Registry = {
   middleware: { ref: string; label: string; note: string; params_schema: JsonSchema }[];
 };
 
-export type Secret = {
-  name: string;
-  description: string;
-  value_masked: string;
-  updated_at: string;
-  /** Agents whose active version refers to this secret. */
+export type AllowedHost = {
+  host: string;
+  /** "env" comes from the server's environment and cannot be removed from the web. */
+  source: 'env' | 'ui';
+  note: string;
+  added_by: string | null;
+  added_at: string | null;
   used_by: string[];
 };
 
-export type SecretInput = { name: string; description: string; value?: string | null };
+export type AllowedHosts = { hosts: AllowedHost[]; blocked: { host: string; used_by: string[] }[] };
 
 export type ToolTestResult = { ok: boolean; result?: string; error?: string };
+
+/** An AI-drafted or AI-edited spec. Never saved by the server: the user saves it. */
+export type GenerateResult = {
+  spec: Spec;
+  summary: string;
+  /** Things the AI could not do and the user has to, such as adding an HTTP tool. */
+  todo: string[];
+  /** What still stops the spec from being saved here, such as a missing connection. */
+  problems: string[];
+  attempts: number;
+  elapsed_s?: number;
+  model?: string;
+};
+
+/** Where an AI draft or edit is while the user waits. Later events keep earlier fields. */
+export type GenerateProgress = {
+  phase: 'waiting' | 'thinking' | 'writing' | 'checking' | 'retry';
+  attempt?: number;
+  chars?: number;
+  problems?: string[];
+  /** The model doing the drafting or editing. */
+  model?: string;
+};
 export type McpToolInfo = { name: string; description: string };
 
 export type AuditRun = {
@@ -162,7 +186,23 @@ export type RunEvent =
   | { event: 'step'; data: { node: string } }
   | { event: 'interrupt'; data: { payload: { id: string; value: { action_requests?: ActionRequest[] } }[] } }
   | { event: 'error'; data: { message: string } }
-  | { event: 'done'; data: { elapsed_s: number } };
+  | { event: 'done'; data: { elapsed_s: number } }
+  // Only in a saved chat's history: what the user typed, and how they answered an approval.
+  | { event: 'user'; data: { text: string } }
+  | { event: 'decision'; data: { decision: 'accept' | 'reject' | 'edit' } };
+
+export type ChatRow = {
+  id: string;
+  agent_id: string;
+  /** Empty until the first message, which becomes the title. */
+  title: string;
+  created_at: string;
+  updated_at: string;
+  turns: number;
+  running: boolean;
+};
+
+export type ChatDetail = ChatRow & { events: RunEvent[] };
 
 export class ApiError extends Error {
   constructor(
@@ -240,6 +280,9 @@ export const api = {
       'POST',
       input,
     ),
+  /** Models the connection's key can use, asked from the provider. `error` set means type the name instead. */
+  connectionModels: (id: string) =>
+    call<{ models: string[]; error: string | null }>(`/api/connections/${encodeURIComponent(id)}/models`),
   deleteConnection: (id: string) => call<unknown>(`/api/connections/${id}`, 'DELETE'),
   testConnection: (id: string) =>
     call<{ ok: boolean; elapsed_s: number; reply_preview?: string; error?: string }>(
@@ -250,15 +293,34 @@ export const api = {
   applyConnection: (id: string) =>
     call<{ updated: { name: string; version: number }[] }>(`/api/connections/${id}/apply-to-all`, 'POST', {}),
 
-  secrets: () => call<Secret[]>('/api/secrets'),
-  createSecret: (input: SecretInput) => call<Secret>('/api/secrets', 'POST', input),
-  updateSecret: (name: string, input: SecretInput) => call<Secret>(`/api/secrets/${name}`, 'PUT', input),
-  deleteSecret: (name: string) => call<unknown>(`/api/secrets/${name}`, 'DELETE'),
+
+  allowedHosts: () => call<AllowedHosts>('/api/allowed-hosts'),
+  chats: () => call<ChatRow[]>('/api/chats'),
+  chat: (id: string) => call<ChatDetail>(`/api/chats/${id}`),
+  createChat: (agentId: string) => call<ChatRow>('/api/chats', 'POST', { agent_id: agentId }),
+  renameChat: (id: string, title: string) => call<ChatRow>(`/api/chats/${id}`, 'PATCH', { title }),
+  deleteChat: (id: string) => call<unknown>(`/api/chats/${id}`, 'DELETE'),
+  allowHost: (host: string, note = '') => call<AllowedHost>('/api/allowed-hosts', 'POST', { host, note }),
+  removeHost: (host: string) => call<unknown>(`/api/allowed-hosts/${encodeURIComponent(host)}`, 'DELETE'),
 
   testHttpTool: (spec: HttpToolSpec, args: Record<string, unknown>) =>
     call<ToolTestResult>('/api/tools/http/test', 'POST', { spec, args }),
   listMcpTools: (server: McpServer) =>
     call<{ ok: boolean; tools?: McpToolInfo[]; error?: string }>('/api/tools/mcp/list', 'POST', { server }),
+
+  generateAgent: (
+    connection: string,
+    description: string,
+    onProgress: (p: GenerateProgress) => void,
+    signal?: AbortSignal,
+  ) => streamGenerate('/api/agents/generate', { connection, description }, onProgress, signal),
+  refineAgent: (
+    spec: Spec,
+    instruction: string,
+    connection: string | null,
+    onProgress: (p: GenerateProgress) => void,
+    signal?: AbortSignal,
+  ) => streamGenerate('/api/agents/refine', { spec, instruction, connection }, onProgress, signal),
 
   checkPython: (code: string) =>
     call<{ enabled: boolean; ok: boolean; problems: string[]; input_schema: unknown; description: string }>(
@@ -312,6 +374,43 @@ export async function streamRun(
       if (event && data) onEvent({ event, data: JSON.parse(data) } as RunEvent);
     }
   }
+}
+
+// Generate and refine answer with one JSON object per line: progress lines, then a result or an error.
+async function streamGenerate(
+  path: string,
+  body: unknown,
+  onProgress: (p: GenerateProgress) => void,
+  signal?: AbortSignal,
+): Promise<GenerateResult> {
+  const response = await fetch(path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    signal,
+  });
+  await leaveIfShutOut(response);
+  if (!response.ok || !response.body) throw new ApiError(response.status, await problemsOf(response));
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    buffer += decoder.decode(value, { stream: !done });
+    let cut: number;
+    while ((cut = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, cut).trim();
+      buffer = buffer.slice(cut + 1);
+      if (!line) continue;
+      const { type, ...data } = JSON.parse(line);
+      if (type === 'progress') onProgress(data as GenerateProgress);
+      else if (type === 'result') return data as GenerateResult;
+      else if (type === 'error') throw new ApiError(data.status ?? 502, [data.message]);
+    }
+    if (done) break;
+  }
+  throw new ApiError(502, ['การเชื่อมต่อหลุดก่อน AI ตอบเสร็จ ลองใหม่อีกครั้ง']);
 }
 
 export function messageOf(error: unknown): string {

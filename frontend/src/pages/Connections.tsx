@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, messageOf, type Connection } from '../api';
+import { useConfirm } from '../components/Confirm';
 import { ConnectionDialog } from '../components/ConnectionDialog';
 import { Problems } from '../components/Problems';
 
@@ -8,6 +9,7 @@ export function Connections() {
   const [problems, setProblems] = useState<string[]>([]);
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [dialog, setDialog] = useState<{ editing?: Connection } | null>(null);
+  const confirm = useConfirm();
 
   const load = () =>
     api
@@ -94,8 +96,13 @@ export function Connections() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        if (!window.confirm(`ตั้ง ${c.name} ให้ agent ทุกตัว? แต่ละตัวจะถูกบันทึกเป็นเวอร์ชันใหม่`)) return;
+                      onClick={async () => {
+                        const ok = await confirm({
+                          title: `ใช้ ${c.name} กับ agent ทั้งหมด?`,
+                          body: 'agent ทุกตัวจะเปลี่ยนไปใช้ connection และ model นี้ แต่ละตัวถูกบันทึกเป็นเวอร์ชันใหม่ ย้อนกลับได้จากเวอร์ชันเดิม',
+                          confirmLabel: 'ใช้กับทั้งหมด',
+                        });
+                        if (!ok) return;
                         void act(c.id, async () => {
                           const result = await api.applyConnection(c.id);
                           return `ตั้งให้ agent ${result.updated.length} ตัวแล้ว`;
@@ -107,8 +114,14 @@ export function Connections() {
                     <button
                       type="button"
                       className="ghost danger"
-                      onClick={() => {
-                        if (!window.confirm(`ลบ connection ${c.name}? agent ที่ใช้อยู่จะตอบไม่ได้`)) return;
+                      onClick={async () => {
+                        const ok = await confirm({
+                          title: `ลบ connection ${c.name}?`,
+                          body: 'agent ที่ใช้ connection นี้อยู่จะตอบไม่ได้จนกว่าจะเลือก connection อื่น ลบแล้วกู้คืนไม่ได้',
+                          confirmLabel: 'ลบ connection',
+                          danger: true,
+                        });
+                        if (!ok) return;
                         void api
                           .deleteConnection(c.id)
                           .then(load)

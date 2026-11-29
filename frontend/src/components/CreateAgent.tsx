@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api, messageOf, type Connection } from '../api';
 import { useAgents } from '../agents';
+import { DescribeAgent } from './DescribeAgent';
 import { Modal } from './Modal';
 import { Problems } from './Problems';
 
@@ -13,6 +14,7 @@ export function CreateAgent({ onClose }: { onClose: () => void }) {
   const [problems, setProblems] = useState<string[]>([]);
   const [connections, setConnections] = useState<Connection[] | null>(null);
   const [connection, setConnection] = useState('');
+  const [mode, setMode] = useState<'describe' | 'manual'>('describe');
 
   useEffect(() => {
     api
@@ -52,7 +54,18 @@ export function CreateAgent({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <Modal title="สร้าง agent" onClose={onClose}>
+    <Modal title="สร้าง agent" wide onClose={onClose}>
+      <div className="mode-switch" role="tablist">
+        <button type="button" role="tab" aria-selected={mode === 'describe'} className={mode === 'describe' ? 'on' : ''} onClick={() => setMode('describe')}>
+          บรรยายให้ AI ร่าง
+        </button>
+        <button type="button" role="tab" aria-selected={mode === 'manual'} className={mode === 'manual' ? 'on' : ''} onClick={() => setMode('manual')}>
+          กรอกเอง
+        </button>
+      </div>
+      {mode === 'describe' ? (
+        <DescribeAgent compact onDone={onClose} />
+      ) : (
       <form onSubmit={create}>
         <label className="field">
           ชื่อ (a-z, 0-9, _ และ -)
@@ -75,7 +88,7 @@ export function CreateAgent({ onClose }: { onClose: () => void }) {
         </label>
         {connections?.length === 0 && (
           <p className="notice" style={{ marginBottom: 12 }}>
-            ต้องมี connection ก่อนสร้าง agent <Link to="/connections" onClick={onClose}>ไปหน้า Connections</Link>
+            ต้องมี connection ก่อนสร้าง agent <Link to="/connections" onClick={onClose}>ไปหน้า LLM Connections</Link>
           </p>
         )}
         <Problems items={problems} />
@@ -88,6 +101,7 @@ export function CreateAgent({ onClose }: { onClose: () => void }) {
           </button>
         </div>
       </form>
+      )}
     </Modal>
   );
 }

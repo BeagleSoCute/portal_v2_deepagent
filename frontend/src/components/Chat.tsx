@@ -1,7 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
-import { Link } from 'react-router-dom';
-import { messageOf, streamRun, type ActionRequest, type RunEvent, type Spec } from '../api';
+import { messageOf, streamRun, type ActionRequest, type RunEvent } from '../api';
 
 type Item =
   | { type: 'user'; text: string }
@@ -53,6 +52,12 @@ function applyEvent(items: Item[], event: RunEvent): Item[] {
       return [...items, { type: 'error', text: event.data.message }];
     case 'done':
       return [...items, { type: 'meta', text: `เสร็จใน ${event.data.elapsed_s} วินาที` }];
+    case 'user':
+      return [...items, { type: 'user', text: event.data.text }];
+    case 'decision': {
+      const state = ({ accept: 'approved', reject: 'rejected', edit: 'edited' } as const)[event.data.decision];
+      return items.map((item) => (item.type === 'approval' && item.state === 'pending' ? { ...item, state } : item));
+    }
     default:
       return items;
   }
@@ -143,28 +148,39 @@ function Approval({
   );
 }
 
+/** Rebuilds a saved conversation from the events it was streamed with. */
+export const replay = (events: RunEvent[]): Item[] => events.reduce(applyEvent, []);
+
 export function Chat({
-  agentId,
-  draft,
-  dirty,
-  title,
-  subtitle,
-  version,
-  needsConnection,
+  target,
+  name,
+  header,
+  banner,
+  notice,
+  empty,
+  initialEvents,
+  onActivity,
 }: {
-  agentId: string;
-  draft: Spec;
-  dirty: boolean;
-  title: string;
-  subtitle: string;
-  version: number;
-  /** No LLM is set up yet, so a message could only fail. */
-  needsConnection: boolean;
+  /** Who answers: a saved chat ({chat_id}), a saved agent ({agent_id}) or an unsaved draft ({spec}). */
+  target: Record<string, unknown>;
+  /** The agent's name, for the message box. */
+  name: string;
+  header: ReactNode;
+  /** Shown between the header and the conversation, such as the bar that asks the AI to edit the agent. */
+  banner?: ReactNode;
+  /** Shown above the conversation, such as a note that no LLM is set up yet. */
+  notice?: ReactNode;
+  /** Shown while there are no messages. */
+  empty: ReactNode;
+  /** A saved chat's history. */
+  initialEvents?: RunEvent[];
+  /** Called when a run starts and when it ends, so lists showing this chat can refresh. */
+  onActivity?: () => void;
 }) {
-  const [items, setItems] = useState<Item[]>([]);
+  const [items, setItems] = useState<Item[]>(() => replay(initialEvents ?? []));
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
-  const [thread, setThread] = useState(newThread);
+  const [thread] = useState(newThread);
   const abort = useRef<AbortController | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
 
@@ -174,8 +190,6 @@ export function Chat({
 
   useEffect(() => () => abort.current?.abort(), []);
 
-  // Unsaved edits are sent along, so a change can be tried before it becomes a version.
-  const target = dirty ? { spec: draft } : { agent_id: agentId };
   const waiting = items.some((item) => item.type === 'approval' && item.state === 'pending');
 
   async function run(path: '/api/runs/stream' | '/api/runs/resume', body: Record<string, unknown>) {
@@ -185,7 +199,10 @@ export function Chat({
       await streamRun(
         path,
         { ...target, thread_id: thread, ...body },
-        (event) => setItems((current) => applyEvent(current, event)),
+        (event) => {
+          setItems((current) => applyEvent(current, event));
+          if (event.event === 'start') onActivity?.();
+        },
         abort.current.signal,
       );
     } catch (error) {
@@ -194,6 +211,7 @@ export function Chat({
       }
     } finally {
       setBusy(false);
+      onActivity?.();
     }
   }
 
@@ -202,51 +220,23 @@ export function Chat({
     const message = text.trim();
     if (!message || busy || waiting) return;
     setText('');
-    setItems((current) => [...current, { type: 'user', text: message }]);
+    setItems((current) => applyEvent(current, { event: 'user', data: { text: message } }));
     void run('/api/runs/stream', { message });
   }
 
   function decide(decision: 'accept' | 'reject' | 'edit', editedArgs?: Record<string, unknown>) {
-    const state = ({ accept: 'approved', reject: 'rejected', edit: 'edited' } as const)[decision];
-    setItems((current) =>
-      current.map((item) => (item.type === 'approval' && item.state === 'pending' ? { ...item, state } : item)),
-    );
+    setItems((current) => applyEvent(current, { event: 'decision', data: { decision } }));
     void run('/api/runs/resume', { decision, edited_args: editedArgs });
-  }
-
-  function reset() {
-    abort.current?.abort();
-    setItems([]);
-    setThread(newThread());
   }
 
   return (
     <section className="chat" aria-label="ทดลองแชท">
-      <header className="chat-head">
-        <div className="chat-title">
-          <h1>{title}</h1>
-          <span className="badge">v{version}</span>
-          {dirty && <span className="badge warn">กำลังลอง draft ที่ยังไม่บันทึก</span>}
-          <p className="muted">{subtitle}</p>
-        </div>
-        <button type="button" onClick={reset}>
-          ห้องใหม่
-        </button>
-      </header>
+      {header}
+      {banner}
 
       <div className="chat-log" aria-live="polite">
-        {needsConnection && (
-          <p className="notice">
-            agent นี้ยังไม่ได้เลือก LLM connection เปิดการ์ด Model ทางขวาเพื่อเลือก หรือเพิ่มใหม่ด้วย Base URL และ API key
-            (จัดการทั้งหมดได้ที่ <Link to="/connections">LLM Connections</Link>)
-          </p>
-        )}
-        {items.length === 0 && (
-          <div className="chat-empty">
-            <p className="chat-empty-title">ลองคุยกับ {title}</p>
-            <p className="muted">การแก้ค่าทางขวามีผลกับข้อความถัดไปทันที ยังไม่ต้องบันทึก</p>
-          </div>
-        )}
+        {notice}
+        {items.length === 0 && <div className="chat-empty">{empty}</div>}
         {items.map((item, index) => {
           if (item.type === 'user') return <div key={index} className="bubble user">{item.text}</div>;
           if (item.type === 'assistant') {
@@ -287,7 +277,7 @@ export function Chat({
         <div className="composer">
           <input
             aria-label="ข้อความถึง agent"
-            placeholder={waiting ? 'ตัดสินใจเรื่องการอนุมัติก่อน' : `ถาม ${title}`}
+            placeholder={waiting ? 'ตัดสินใจเรื่องการอนุมัติก่อน' : `ถาม ${name}`}
             value={text}
             disabled={waiting}
             onChange={(e) => setText(e.target.value)}

@@ -2,11 +2,15 @@ import { useEffect, useState } from 'react';
 import { Route, Routes } from 'react-router-dom';
 import { api, messageOf, Redirecting, type Me } from './api';
 import { AgentsProvider } from './agents';
+import { ChatsProvider } from './chats';
+import { ConfirmProvider } from './components/Confirm';
 import { Sidebar } from './components/Sidebar';
+import { AllowedHosts } from './pages/AllowedHosts';
+import { ChatPage } from './pages/ChatPage';
 import { Audit } from './pages/Audit';
 import { Connections } from './pages/Connections';
 import { Home } from './pages/Home';
-import { Secrets } from './pages/Secrets';
+import { NewChat } from './pages/NewChat';
 import { Workbench } from './pages/Workbench';
 
 function SignedIn() {
@@ -33,19 +37,23 @@ function SignedIn() {
 
   return (
     <AgentsProvider>
+      <ChatsProvider>
       <div className="shell">
         <Sidebar me={me} />
         <div className="shell-main">
           <Routes>
             <Route path="/" element={<Home />} />
             <Route path="/agents/:id" element={<Workbench />} />
+            <Route path="/chats/new" element={<NewChat />} />
+            <Route path="/chats/:chatId" element={<ChatPage />} />
             <Route path="/connections" element={<Connections />} />
-            <Route path="/secrets" element={<Secrets />} />
+            <Route path="/allowed-hosts" element={<AllowedHosts />} />
             <Route path="/audit" element={<Audit />} />
             <Route path="*" element={<p className="page muted">ไม่พบหน้านี้</p>} />
           </Routes>
         </div>
       </div>
+      </ChatsProvider>
     </AgentsProvider>
   );
 }
@@ -66,10 +74,12 @@ function LoggedOut() {
 
 export function App() {
   return (
-    <Routes>
-      {/* Reached after logout, so it must not ask who is signed in. */}
-      <Route path="/logged-out" element={<LoggedOut />} />
-      <Route path="*" element={<SignedIn />} />
-    </Routes>
+    <ConfirmProvider>
+      <Routes>
+        {/* Reached after logout, so it must not ask who is signed in. */}
+        <Route path="/logged-out" element={<LoggedOut />} />
+        <Route path="*" element={<SignedIn />} />
+      </Routes>
+    </ConfirmProvider>
   );
 }

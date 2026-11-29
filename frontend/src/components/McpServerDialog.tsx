@@ -1,12 +1,13 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
-import { api, messageOf, type McpServer, type McpToolInfo, type Secret } from '../api';
+import { api, messageOf, type McpServer, type McpToolInfo } from '../api';
+import { HostNotice } from './HostNotice';
 import { Modal } from './Modal';
 import { Problems } from './Problems';
 
 const SLUG = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
 const SECRET_PREFIX = 'secret:';
 
+// 'secret' values are the name of an environment variable on the server; the token itself never enters the spec.
 type Header = { name: string; source: 'text' | 'secret'; value: string };
 
 const headersFrom = (headers: Record<string, string>): Header[] =>
@@ -26,14 +27,12 @@ export type McpChoice = { name: string; server: McpServer; tools: string[] };
 export function McpServerDialog({
   initial,
   takenNames,
-  secrets,
   allowedHosts,
   onSave,
   onClose,
 }: {
   initial?: McpChoice;
   takenNames: string[];
-  secrets: Secret[];
   allowedHosts: string[];
   onSave: (choice: McpChoice) => void;
   onClose: () => void;
@@ -90,7 +89,7 @@ export function McpServerDialog({
     if (!SLUG.test(name)) out.push('ชื่อ server ต้องขึ้นต้นด้วยตัวอักษร และใช้ได้แค่ a-z, 0-9, _ และ -');
     if (takenNames.includes(name)) out.push(`มีชื่อ ${name} อยู่แล้ว`);
     if (!/^https?:\/\/[^/]+/.test(url)) out.push('URL ต้องขึ้นต้นด้วย http:// หรือ https://');
-    if (headers.some((h) => h.source === 'secret' && !h.value)) out.push('เลือก secret ของทุก header ที่ใช้ secret');
+    if (headers.some((h) => h.source === 'secret' && !h.value)) out.push('ใส่ชื่อตัวแปร env ของทุก header ที่ดึงค่าจาก env');
     if (picked.length === 0) out.push('กด "เชื่อมต่อและดึงรายการ tool" แล้วเลือกอย่างน้อยหนึ่ง tool');
     setProblems(out);
     if (out.length) return;
@@ -130,14 +129,14 @@ export function McpServerDialog({
           }}
         />
       </label>
-      {host && !allowedHosts.includes(host) && (
-        <p className="notice" style={{ marginBottom: 12 }}>
-          ปลายทาง <code>{host}</code> ยังไม่อยู่ในรายการที่ผู้ดูแลระบบอนุญาต จะเชื่อมต่อไม่ได้จนกว่าจะเพิ่ม
-        </p>
-      )}
+      <HostNotice host={host} allowedHosts={allowedHosts} what="MCP server" />
 
       <p className="section-label">Header ที่ส่งไปด้วย</p>
-      {headers.length === 0 && <p className="hint">ไม่มี ถ้า server ต้องใช้ token ให้เพิ่ม header แล้วเลือก secret</p>}
+      {headers.length === 0 && (
+        <p className="hint">
+          ไม่มี ถ้า server ต้องใช้ token ให้เพิ่ม header แล้วเลือก "ตัวแปร env บน server" token จะไม่ถูกเก็บใน config ของ agent
+        </p>
+      )}
       {headers.map((header, index) => (
         <div key={index} className="line line-headers">
           <label className="field">
@@ -150,21 +149,19 @@ export function McpServerDialog({
               value={header.source}
               onChange={(e) => setHeader(index, { source: e.target.value as Header['source'], value: '' })}
             >
-              <option value="secret">Secret</option>
-              <option value="text">พิมพ์เอง</option>
+              <option value="secret">ตัวแปร env บน server</option>
+              <option value="text">พิมพ์ค่าเอง</option>
             </select>
           </label>
           {header.source === 'secret' ? (
             <label className="field">
-              Secret
-              <select value={header.value} onChange={(e) => setHeader(index, { value: e.target.value })}>
-                <option value="">เลือก secret</option>
-                {secrets.map((s) => (
-                  <option key={s.name} value={s.name}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
+              ชื่อตัวแปร env
+              <input
+                className="code"
+                value={header.value}
+                placeholder="ORDERS_MCP_TOKEN"
+                onChange={(e) => setHeader(index, { value: e.target.value.trim() })}
+              />
             </label>
           ) : (
             <label className="field">
@@ -181,13 +178,8 @@ export function McpServerDialog({
         <button type="button" onClick={() => setHeaders([...headers, { name: '', source: 'secret', value: '' }])}>
           เพิ่ม header
         </button>
-        {secrets.length === 0 && (
-          <span className="hint">
-            ยังไม่มี secret{' '}
-            <Link to="/secrets" target="_blank">
-              เพิ่มในหน้า Secrets
-            </Link>
-          </span>
+        {headers.some((h) => h.source === 'text' && h.value) && (
+          <span className="hint">ค่าที่พิมพ์เองจะถูกเก็บใน config และเห็นได้ในหน้า JSON อย่าใส่ token ตรงนี้</span>
         )}
       </div>
 

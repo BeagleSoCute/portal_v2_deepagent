@@ -148,9 +148,10 @@ def _current_time():
 # --------------------------------------------------------------------------- http
 
 def allowed_hosts() -> set[str]:
-    """ปลายทางที่ HTTP tool และ MCP server เรียกได้ — นโยบายของ deployment ว่าง = บล็อกหมด"""
-    raw = os.getenv("HTTP_TOOL_ALLOWED_HOSTS", "").strip()
-    return {h.strip().lower() for h in raw.split(",") if h.strip()}
+    """ปลายทางที่ HTTP tool และ MCP server เรียกได้ = env + ที่ตั้งจากหน้าเว็บ · ว่าง = บล็อกหมด"""
+    from .. import allowed_hosts as hosts_store
+
+    return hosts_store.all_hosts()
 
 
 def host_problem(url: str) -> str | None:
@@ -235,7 +236,7 @@ def mcp_connection(server: Any) -> dict[str, Any]:
             name = value[len(secrets_store.SECRET_PREFIX):]
             real = secrets_store.resolve(name)
             if not real:
-                raise RuntimeError(f"ยังไม่มี secret ชื่อ '{name}' ในหน้า Secrets")
+                raise RuntimeError(f"ไม่พบค่า '{name}' บน server — ให้ผู้ดูแลตั้งตัวแปร env ชื่อนี้ แล้วรีสตาร์ท backend")
             headers[key] = real
         else:
             headers[key] = value
@@ -259,7 +260,31 @@ def list_mcp_tools(server: Any) -> list[Any]:
     from langchain_mcp_adapters.client import MultiServerMCPClient
 
     client = MultiServerMCPClient({"server": mcp_connection(server)})
-    return _run_async(client.get_tools())
+    try:
+        return _run_async(client.get_tools())
+    except BaseException as exc:  # noqa: BLE001 — the adapter wraps the real error in ExceptionGroups
+        raise RuntimeError(_mcp_problem(exc)) from exc
+
+
+def _mcp_problem(exc: BaseException) -> str:
+    """ข้อความที่ user อ่านรู้เรื่อง แทน 'unhandled errors in a TaskGroup'"""
+    import httpx
+
+    leaf = exc
+    while isinstance(leaf, BaseExceptionGroup) and leaf.exceptions:
+        leaf = leaf.exceptions[0]
+    if isinstance(leaf, httpx.HTTPStatusError):
+        code = leaf.response.status_code
+        if code in (401, 403):
+            return f"server ปฏิเสธการเชื่อมต่อ ({code}) token ใน header ผิดหรือไม่ได้ใส่"
+        if code == 404:
+            return "ไม่พบ MCP ที่ URL นี้ (404) ตรวจ path เช่น /mcp"
+        return f"server ตอบกลับ HTTP {code}"
+    if isinstance(leaf, httpx.ConnectError):
+        return "ต่อ server ไม่ได้ ตรวจ URL ว่า server เปิดอยู่ และเครื่องนี้เข้าถึงได้"
+    if isinstance(leaf, httpx.TimeoutException):
+        return "server ไม่ตอบภายในเวลาที่กำหนด"
+    return f"{type(leaf).__name__}: {leaf}"[:500]
 
 
 def build_mcp_tools(servers: dict[str, Any], entries: list[Any]) -> list[Any]:

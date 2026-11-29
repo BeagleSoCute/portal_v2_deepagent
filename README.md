@@ -92,6 +92,20 @@ Agent ตัวอย่าง 2 ตัว (`quote-desk` และ `pdf-generato
 
 ยังแก้ได้เฉพาะใน JSON: `response_format` (บังคับรูปแบบคำตอบ) และ `backend_preset` (ที่เก็บไฟล์ของ agent)
 
+### สร้างและแก้ agent ด้วย AI
+
+- **สร้าง:** กด "+ สร้าง agent" แล้วบรรยายว่าอยากได้ agent แบบไหน (หรือพิมพ์ในหน้าแรกเมื่อยังไม่มี agent)
+  เลือก LLM connection ที่ใช้ร่าง ถ้ามีตัวเดียวระบบเลือกให้ และจำตัวที่ใช้ล่าสุดไว้ใน browser
+- **ร่างแล้วยังไม่บันทึก:** draft เปิดที่ `/agents/new` ลองแชท แก้ในแผงตั้งค่า แล้วกด "สร้าง agent" เอง
+  draft อยู่ใน tab นั้น (refresh ได้) และไม่ถึง server จนกว่าจะกดสร้าง
+- **แก้ด้วย AI:** ช่อง "สั่ง AI แก้ agent นี้" เหนือแชท ใช้ connection ของ agent ผลเป็นการแก้ที่ยังไม่บันทึกเหมือนแก้เอง
+- **AI ทำได้:** instructions, builtin tool, guardrail, การอนุมัติ, skills, memory, subagents และ Python tool
+  (โค้ดผ่าน AST guard และไม่รันตอนร่าง)
+- **AI ไม่ทำ:** HTTP tool, MCP server และ secret ระบบตัดทิ้งและบอกเป็นรายการ "ต้องทำเอง" แทน
+  ตอนแก้ agent ที่มี HTTP หรือ MCP tool อยู่แล้ว AI เปลี่ยน URL หรือ secret ของ tool เหล่านั้นไม่ได้ และเปลี่ยน connection ของ agent ไม่ได้
+- **ตรวจก่อนส่ง:** ผลจาก AI ผ่าน AgentSpec และการตรวจชุดเดียวกับตอนบันทึก ถ้าไม่ผ่านจะส่งปัญหากลับให้ AI แก้สูงสุด 3 รอบ
+- **Audit:** ทุกการร่างและแก้บันทึกเป็น `agent.generate` และ `agent.refine` พร้อมคำสั่งของ user
+
 ### HTTP tool และ MCP server
 
 - **HTTP tool:** กรอก method, URL (ใส่ `{ชื่อ}` ในจุดที่ต้องแทนค่า), วิธี login, และค่าที่ agent ต้องส่ง พร้อมเลือกว่าแต่ละค่าไปทาง URL, query string หรือ JSON body

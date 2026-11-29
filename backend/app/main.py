@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,9 @@ from sqlalchemy.orm import sessionmaker
 
 load_dotenv()
 
-from . import factory  # noqa: E402
+from . import allowed_hosts as hosts_store  # noqa: E402
+from . import factory, generator  # noqa: E402
+from .chats import ChatStore, compact  # noqa: E402
 from .audit import SINK as AUDIT, RunAudit  # noqa: E402
 from .auth import routes as auth_routes  # noqa: E402
 from .auth.config import Settings  # noqa: E402
@@ -31,7 +34,7 @@ from .auth.current_user import NoAccess, SessionLocks, User, require_user  # noq
 from .auth.db import Base, make_engine  # noqa: E402
 from .auth.oidc import OidcClient  # noqa: E402
 from .auth.sessions import delete_expired_sessions  # noqa: E402
-from .connections import KIND_LABELS, ConnectionInput, ConnectionStore, test_connection  # noqa: E402
+from .connections import KIND_LABELS, ConnectionInput, ConnectionStore, list_models, test_connection  # noqa: E402
 from .registry import middleware as mw_registry  # noqa: E402
 from .registry import models as model_registry  # noqa: E402
 from .registry import python_tools  # noqa: E402
@@ -88,6 +91,7 @@ async def no_access(_request: Request, _error: NoAccess) -> JSONResponse:
 store = SpecStore()
 connections = ConnectionStore()
 secrets = SecretStore()
+chats = ChatStore()
 
 # checkpointer เป็น Tier B: ระบบเลือกให้ ไม่ใช่ user
 try:
@@ -300,7 +304,7 @@ def _environment_problems(spec: AgentSpec) -> list[str]:
             out.append(f"MCP server '{name}': {problem}")
     for name in sorted(_secret_refs(spec)):
         if not secrets.exists(name) and not os.getenv(name):
-            out.append(f"อ้าง secret '{name}' ที่ยังไม่ได้สร้างในหน้า Secrets")
+            out.append(f"ไม่พบค่า '{name}' บน server — ให้ผู้ดูแลตั้งตัวแปร env ชื่อนี้ แล้วรีสตาร์ท backend")
     return out
 
 
@@ -404,6 +408,22 @@ async def test_connection_draft(body: ConnectionDraftTest) -> dict[str, Any]:
     return await asyncio.to_thread(test_connection, draft, body.model)
 
 
+@api.get("/connections/{cid}/models")
+async def connection_models(cid: str) -> dict[str, Any]:
+    """รายชื่อ model ที่ connection นี้ใช้ได้ สำหรับ dropdown ในการ์ด Model
+
+    ขอไม่สำเร็จไม่ถือเป็น error ของหน้า: คืน error ให้ UI กลับไปใช้ช่องพิมพ์ชื่อเอง
+    """
+    try:
+        conn = connections.get(cid)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    try:
+        return {"models": await asyncio.to_thread(list_models, conn), "error": None}
+    except Exception as exc:  # noqa: BLE001
+        return {"models": [], "error": str(exc)[:200]}
+
+
 @api.post("/connections/{cid}/test")
 async def test_connection_endpoint(cid: str, body: ConnectionTest) -> dict[str, Any]:
     """ยิงจริงหนึ่งครั้งสั้น ๆ — บอกผู้ใช้ตรงนั้นเลยว่า base_url/key ใช้ได้ไหม
@@ -450,6 +470,133 @@ async def run_python_tool(body: PythonToolDraft) -> dict[str, Any]:
     return await asyncio.to_thread(
         python_tools.run_code, body.code, body.kwargs, timeout_s=body.timeout_s
     )
+
+
+# --------------------------------------------------------------------------- generate with AI
+class GenerateRequest(BaseModel):
+    connection: str = Field(description="ชื่อหรือ id ของ LLM connection ที่ใช้ร่าง")
+    description: str = Field(max_length=4000)
+
+
+class RefineRequest(BaseModel):
+    spec: dict[str, Any]
+    instruction: str = Field(max_length=4000)
+    connection: str | None = Field(default=None, description="เว้นว่าง = ใช้ connection ของ agent")
+
+
+def _generator_connection(ref: str | None):
+    if not ref:
+        raise HTTPException(422, "เลือก LLM connection ก่อน")
+    try:
+        conn = connections.get(ref)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, f"ไม่พบ connection '{ref}'") from exc
+    if conn.kind == "mock":
+        raise HTTPException(422, "connection นี้ใช้ร่าง agent ไม่ได้ เลือก LLM จริง")
+    return conn
+
+
+def _audit_generation(request: Request, action: str, text: str, result: dict[str, Any] | None, error: str | None,
+                      status: str | None = None) -> None:
+    """บันทึกว่าใครให้ AI ร่างหรือแก้อะไร — เก็บคำสั่งที่ตัดแล้ว ไม่เก็บ spec ทั้งก้อน"""
+    AUDIT.write({
+        "resource_type": "agent", "resource_id": (result or {}).get("spec", {}).get("name"),
+        "action": action, "status": status or ("failed" if error else "success"),
+        **{k: v for k, v in _actor(request).items() if k != "request_url"},
+        "request": text[:2000],
+        "result": {"error": error} if error else {"summary": (result or {}).get("summary", "")[:500],
+                                                     "attempts": (result or {}).get("attempts"),
+                                                     "elapsed_s": (result or {}).get("elapsed_s"),
+                                                     "model": (result or {}).get("model")},
+        "optional_info": {"event": f"agent.{action}"},
+    })
+
+
+_GENERATION_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _generate(request: Request, action: str, text: str, work) -> StreamingResponse:
+    """รันงานร่าง/แก้ใน thread แล้ว stream สถานะเป็น NDJSON ทีละบรรทัด
+
+    บรรทัดสุดท้ายเป็น {"type": "result", ...} หรือ {"type": "error", "status": 422|502, "message": ...}
+    ถ้า user ปิดหน้าหรือกดยกเลิก connection หลุด งานใน thread จะหยุดที่จุดรายงานสถานะถัดไป
+    """
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    stop = threading.Event()
+
+    def on_event(event: dict[str, Any]) -> None:
+        if stop.is_set():
+            raise generator.Cancelled()
+        loop.call_soon_threadsafe(queue.put_nowait, {"type": "progress", **event})
+
+    async def run() -> dict[str, Any] | None:
+        try:
+            result = await asyncio.to_thread(work, on_event)
+        except generator.Cancelled:
+            _audit_generation(request, action, text, None, "user ยกเลิก", status="cancelled")
+            return None
+        except generator.GenerationError as exc:
+            _audit_generation(request, action, text, None, str(exc))
+            return {"type": "error", "status": 422, "message": str(exc)}
+        except Exception as exc:  # noqa: BLE001 — LLM ล่ม, key ผิด, timeout
+            detail = f"เรียก LLM ไม่สำเร็จ: {type(exc).__name__}: {str(exc)[:300]}"
+            if "timeout" in type(exc).__name__.lower():
+                detail = (f"LLM เงียบไปเกิน {generator.IDLE_TIMEOUT_S // 60} นาทีโดยไม่ส่งอะไรกลับมา "
+                          "gateway อาจไม่ว่าง หรือ model นี้คิดนานเกินไป ลองใหม่ หรือเลือก model ที่เร็วกว่าในการ์ด Model")
+            _audit_generation(request, action, text, None, detail)
+            return {"type": "error", "status": 502, "message": detail}
+        _audit_generation(request, action, text, result, None)
+        result["problems"] = _environment_problems(AgentSpec.model_validate(result["spec"]))
+        return {"type": "result", **result}
+
+    async def lines():
+        task = asyncio.create_task(run())
+        # งานใน thread ยังรันต่อจนถึงจุดตรวจถัดไปแม้ client หลุด เก็บ reference ไว้ไม่ให้ถูกเก็บกวาดกลางทาง
+        _GENERATION_TASKS.add(task)
+        task.add_done_callback(_GENERATION_TASKS.discard)
+        getter: asyncio.Future[Any] | None = None
+        try:
+            while True:
+                getter = asyncio.ensure_future(queue.get())
+                await asyncio.wait({getter, task}, return_when=asyncio.FIRST_COMPLETED)
+                if getter.done():
+                    yield json.dumps(getter.result(), ensure_ascii=False) + "\n"
+                    continue
+                getter.cancel()
+                while not queue.empty():
+                    yield json.dumps(queue.get_nowait(), ensure_ascii=False) + "\n"
+                final = task.result()
+                if final is not None:
+                    yield json.dumps(final, ensure_ascii=False) + "\n"
+                return
+        finally:
+            stop.set()
+            if getter is not None and not getter.done():
+                getter.cancel()
+
+    return StreamingResponse(lines(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@api.post("/agents/generate")
+async def generate_agent(body: GenerateRequest, request: Request) -> StreamingResponse:
+    """ร่าง agent จากคำบรรยาย stream สถานะ แล้วจบด้วย draft ที่ยังไม่บันทึก"""
+    conn = _generator_connection(body.connection)
+    return _generate(request, "generate", body.description,
+                     lambda on_event: generator.draft_from_description(conn, body.description, on_event=on_event))
+
+
+@api.post("/agents/refine")
+async def refine_agent(body: RefineRequest, request: Request) -> StreamingResponse:
+    """แก้ draft ตามคำสั่ง stream สถานะ แล้วจบด้วย spec ทั้งก้อนที่แก้แล้ว ยังไม่บันทึก"""
+    try:
+        spec = AgentSpec.model_validate(body.spec)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(422, f"spec ไม่ถูกต้อง: {exc}") from exc
+    conn = _generator_connection(body.connection or spec.model.connection)
+    return _generate(request, "refine", body.instruction,
+                     lambda on_event: generator.refine(conn, spec, body.instruction, on_event=on_event))
 
 
 # --------------------------------------------------------------------------- secrets
@@ -517,6 +664,75 @@ def delete_secret(name: str, request: Request) -> dict[str, str]:
     return {"status": "deleted"}
 
 
+# --------------------------------------------------------------------------- allowed hosts (POC)
+class HostInput(BaseModel):
+    host: str
+    note: str = ""
+
+
+def _host_usage() -> dict[str, list[str]]:
+    """host แต่ละตัวถูก agent ตัวไหนเรียกอยู่ (HTTP tool และ MCP server ของเวอร์ชันที่ใช้งาน)"""
+    from urllib.parse import urlparse
+
+    usage: dict[str, set[str]] = {}
+    for row in store.list_agents():
+        try:
+            spec = store.get(row["id"])
+        except Exception:  # noqa: BLE001
+            continue
+        urls = [t.spec.url_template for t in spec.tools if isinstance(t, HttpTool)]
+        urls += [s.url for s in spec.mcp_servers.values()]
+        for url in urls:
+            if host := (urlparse(url).hostname or "").lower():
+                usage.setdefault(host, set()).add(spec.name)
+    return {h: sorted(names) for h, names in usage.items()}
+
+
+def _audit_host(request: Request, action: str, host: str, note: str = "") -> None:
+    AUDIT.write({
+        "resource_type": "allowed_host", "resource_id": host, "action": action, "status": "success",
+        **{k: v for k, v in _actor(request).items() if k != "request_url"},
+        "request": f"{action} allowed host {host}" + (f" ({note})" if note else ""),
+        "optional_info": {"event": "allowed_host.change"},
+    })
+
+
+@api.get("/allowed-hosts")
+def list_allowed_hosts() -> dict[str, Any]:
+    usage = _host_usage()
+    hosts = [{**e, "used_by": usage.get(e["host"], [])} for e in hosts_store.listing()]
+    # host ที่ agent อ้างแต่ยังไม่อนุญาต — ให้หน้าเว็บเสนอให้เพิ่ม
+    blocked = [{"host": h, "used_by": names} for h, names in sorted(usage.items())
+               if h not in hosts_store.all_hosts()]
+    return {"hosts": hosts, "blocked": blocked}
+
+
+@api.post("/allowed-hosts")
+def add_allowed_host(body: HostInput, request: Request) -> dict[str, Any]:
+    try:
+        entry = hosts_store.add(body.host, body.note, request.state.user.username)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except FileExistsError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    _audit_host(request, "create", entry["host"], entry["note"])
+    factory.invalidate()  # agent ที่สร้างไม่ผ่านเพราะ host ถูกบล็อก จะได้สร้างใหม่
+    return entry
+
+
+@api.delete("/allowed-hosts/{host}")
+def delete_allowed_host(host: str, request: Request) -> dict[str, str]:
+    try:
+        hosts_store.remove(host)
+    except PermissionError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    _audit_host(request, "delete", host.lower())
+    factory.invalidate()
+    return {"status": "deleted"}
+
+
 # --------------------------------------------------------------------------- http + mcp tools
 class HttpToolDraft(BaseModel):
     ref: str = "draft"
@@ -555,12 +771,68 @@ async def list_mcp_tools(body: McpServerDraft) -> dict[str, Any]:
     return await asyncio.to_thread(call)
 
 
+# --------------------------------------------------------------------------- chats
+def _owner(request: Request) -> str:
+    return request.state.user.sub
+
+
+class ChatCreate(BaseModel):
+    agent_id: str
+
+
+class ChatRename(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+
+
+@api.get("/chats")
+def list_chats(request: Request) -> list[dict[str, Any]]:
+    """แชทของผู้ใช้คนนี้ ใหม่สุดก่อน แชทของ agent ที่ถูกลบไปแล้วไม่แสดง"""
+    return chats.for_owner(_owner(request), {a["id"] for a in store.list_agents()})
+
+
+@api.post("/chats")
+def create_chat(body: ChatCreate, request: Request) -> dict[str, Any]:
+    try:
+        store.get(body.agent_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, f"ไม่พบ agent {body.agent_id}") from exc
+    return chats.create(_owner(request), body.agent_id)
+
+
+@api.get("/chats/{chat_id}")
+def get_chat(chat_id: str, request: Request) -> dict[str, Any]:
+    try:
+        return chats.detail(_owner(request), chat_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@api.patch("/chats/{chat_id}")
+def rename_chat(chat_id: str, body: ChatRename, request: Request) -> dict[str, Any]:
+    try:
+        return chats.rename(_owner(request), chat_id, body.title)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@api.delete("/chats/{chat_id}")
+def delete_chat(chat_id: str, request: Request) -> dict[str, str]:
+    if chat_id in chats.running:
+        raise HTTPException(409, "แชทนี้กำลังตอบอยู่ รอให้เสร็จก่อนค่อยลบ")
+    try:
+        chats.delete(_owner(request), chat_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {"status": "deleted"}
+
+
 # --------------------------------------------------------------------------- run
 class RunRequest(BaseModel):
     agent_id: str | None = None
     version: int | None = None
     spec: dict[str, Any] | None = Field(default=None, description="ส่ง spec สด ๆ มาลองได้โดยไม่ต้องบันทึก")
     thread_id: str = "default"
+    chat_id: str | None = Field(default=None, description="แชทที่บันทึกไว้ ส่งแล้ว agent และ thread มาจากแชทนั้น")
     message: str
 
 
@@ -568,6 +840,7 @@ class ResumeRequest(BaseModel):
     agent_id: str | None = None
     spec: dict[str, Any] | None = None
     thread_id: str = "default"
+    chat_id: str | None = None
     decision: str = Field(default="accept", description="accept | reject | edit")
     edited_args: dict[str, Any] | None = None
 
@@ -587,7 +860,8 @@ def _resolve_spec(agent_id: str | None, version: int | None, raw: dict[str, Any]
         raise HTTPException(404, str(exc)) from exc
 
 
-async def _stream(built: factory.BuiltAgent, payload: Any, thread_id: str, ra: RunAudit | None = None):
+async def _stream(built: factory.BuiltAgent, payload: Any, thread_id: str, ra: RunAudit | None = None,
+                  record: list[dict[str, Any]] | None = None):
     started = time.monotonic()
     budget = built.spec.limits.run_timeout_s
     config = {**built.config, "configurable": {"thread_id": thread_id}}
@@ -596,6 +870,8 @@ async def _stream(built: factory.BuiltAgent, payload: Any, thread_id: str, ra: R
         """ยิง SSE ให้ browser + เก็บ event ดิบลง raw trace ในคราวเดียว"""
         if ra is not None:
             ra.raw(event, data)
+        if record is not None:
+            record.append({"event": event, "data": data})
         return _sse(event, data)
 
     if ra is not None:
@@ -693,9 +969,32 @@ def _jsonable(value: Any) -> Any:
         return str(value)
 
 
+def _chat_for_run(chat_id: str, request: Request) -> dict[str, Any]:
+    try:
+        meta = chats.get(_owner(request), chat_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    if chat_id in chats.running:
+        raise HTTPException(409, "แชทนี้กำลังตอบอยู่ รอให้เสร็จก่อน")
+    return meta
+
+
+async def _recorded(chat_id: str, stream: Any, record: list[dict[str, Any]]):
+    """ส่ง stream ต่อให้ browser แล้วเขียน event ลงแชทตอนจบ แม้ browser จะตัดการเชื่อมต่อกลางทาง"""
+    chats.running.add(chat_id)
+    try:
+        async for chunk in stream:
+            yield chunk
+    finally:
+        chats.running.discard(chat_id)
+        chats.append(chat_id, compact(record))
+
+
 @api.post("/runs/stream")
 async def run_stream(req: RunRequest, request: Request) -> StreamingResponse:
-    spec = _resolve_spec(req.agent_id, req.version, req.spec)
+    chat = _chat_for_run(req.chat_id, request) if req.chat_id else None
+    # แชทที่บันทึกไว้คุยกับ agent เวอร์ชันที่ active เสมอ ส่วนหน้าตั้งค่าส่ง spec ร่างมาลองได้
+    spec = _resolve_spec(chat["agent_id"], None, None) if chat else _resolve_spec(req.agent_id, req.version, req.spec)
     if not spec.model.connection:
         raise HTTPException(400, "agent นี้ยังไม่ได้เลือก connection ของ model — เลือกในการ์ด Model ก่อน")
     try:
@@ -703,11 +1002,25 @@ async def run_stream(req: RunRequest, request: Request) -> StreamingResponse:
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(400, f"สร้าง agent จาก spec ไม่ได้: {exc}") from exc
 
+    thread_id = f"chat-{chat['id']}" if chat else req.thread_id
+    messages = [{"role": "user", "content": req.message}]
+    if chat:
+        # ความจำของ agent อยู่ใน memory ถ้า backend รีสตาร์ทไปแล้ว ปูบทสนทนาเดิมให้ใหม่
+        state = await built.agent.aget_state({"configurable": {"thread_id": thread_id}})
+        if not (getattr(state, "values", None) or {}).get("messages"):
+            messages = chats.history_messages(chat["id"]) + messages
+
     ra = AUDIT.begin_run(spec=spec, message=req.message,
-                         actor=_actor(request), thread_id=req.thread_id, kind="run")
-    payload = {"messages": [{"role": "user", "content": req.message}]}
+                         actor=_actor(request), thread_id=thread_id, kind="run")
+    payload = {"messages": messages}
+    if chat:
+        chats.begin_turn(chat["id"], req.message)
+        record: list[dict[str, Any]] = [{"event": "user", "data": {"text": req.message}}]
+        body = _recorded(chat["id"], _stream(built, payload, thread_id, ra, record), record)
+    else:
+        body = _stream(built, payload, thread_id, ra)
     return StreamingResponse(
-        _stream(built, payload, req.thread_id, ra),
+        body,
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -719,8 +1032,11 @@ async def run_resume(req: ResumeRequest, request: Request) -> StreamingResponse:
 
     ออกแบบไว้ตั้งแต่ P2 ตามที่เอกสารเตือน — ถ้าไปเพิ่มทีหลังจะกระทบ API ทั้งชุด
     """
-    spec = _resolve_spec(req.agent_id, None, req.spec)
+    chat = _chat_for_run(req.chat_id, request) if req.chat_id else None
+    spec = _resolve_spec(chat["agent_id"], None, None) if chat else _resolve_spec(req.agent_id, None, req.spec)
     built = factory.get_agent(spec, checkpointer=CHECKPOINTER)
+    if chat:
+        req.thread_id = f"chat-{chat['id']}"
 
     from langgraph.types import Command
 
@@ -753,8 +1069,15 @@ async def run_resume(req: ResumeRequest, request: Request) -> StreamingResponse:
     ra.hitl(req.decision, edited_args=req.edited_args,
             tool_name=", ".join(a["name"] for a in pending))   # ใครกดอนุมัติ บันทึกก่อนเดินต่อ
 
+    resume = Command(resume={"decisions": decisions})
+    if chat:
+        chats.begin_turn(chat["id"], None)
+        record: list[dict[str, Any]] = [{"event": "decision", "data": {"decision": req.decision}}]
+        body = _recorded(chat["id"], _stream(built, resume, req.thread_id, ra, record), record)
+    else:
+        body = _stream(built, resume, req.thread_id, ra)
     return StreamingResponse(
-        _stream(built, Command(resume={"decisions": decisions}), req.thread_id, ra),
+        body,
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
